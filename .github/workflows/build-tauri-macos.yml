@@ -81,6 +81,17 @@ jobs:
       - name: UI regression test
         run: node --test tools/verify/verify-panel-transition.cjs tools/verify/verify-recording-ui.cjs tools/verify/verify-permission-guide.cjs
 
+      # 硬门禁:录制的**接线不变量**(跑不过就不发包)。
+      # 盯的是 2026-10-26 修的那条:「录制功能为什么点击多次只能录上两个」。
+      #   - 桥调用的每个录制命令后端都注册了
+      #     (名字拼错 ⇒ invoke 抛错 ⇒ 被 .catch 吞掉 ⇒ 静默返回默认值);
+      #   - 窗口 Focused 事件真的把「我们是不是前台」推给了排除判定;
+      #   - 宽限期常量是 500ms(与 Electron 侧一致);
+      #   - 界面真的查了 tap_failed、真的读了被排除的点击数。
+      # (判定本身的真值表在 Rust 单测里 —— 见下面的 "Rust unit tests"。)
+      - name: Recording wiring gate
+        run: node --test tools/verify/verify-recording-bridge.cjs
+
       # ⚠️ 2026-10-26:原先这里的「Chromium extension build + e2e test」整步已移除 ——
       #    mac 线只支持 Safari(Apple Events 注入),Chromium 扩展路线整体删除(ADR-0030)。
       #

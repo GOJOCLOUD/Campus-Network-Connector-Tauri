@@ -367,6 +367,9 @@ function installTauriBridge() {
     removeRecordingClick: (index) => invoke('remove_recording_click', { index }).catch(() => false),
     isRecording: () => invoke('is_recording').catch(() => false),
     tapFailed: () => invoke('tap_failed').catch(() => false),
+    // 因「落在这个窗口上」被丢掉的点击次数(诊断用)——
+    // 让「为什么少」看得见:界面上会显示这个数。
+    excludedClickCount: () => invoke('excluded_click_count').catch(() => 0),
 
     // File management
     listFiles: () => invoke('list_files'),

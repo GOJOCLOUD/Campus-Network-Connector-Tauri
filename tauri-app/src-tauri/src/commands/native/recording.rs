@@ -20,7 +20,7 @@
 //! Tauri 没有 Node,也就没有 N-API;这块能力整个用 Rust 重写,
 //! 不再需要 asarUnpack(见 ADR-0003)。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -59,6 +59,14 @@ struct Recorder {
     /// 现在由 App 层在窗口**每次移动/变高**时刷新(见 lib.rs 的 on_window_event),
     /// 点击判定用的永远是当前这一张。
     exclude: Mutex<Option<[f64; 4]>>,
+    /// 本 App 现在是不是**前台**(窗口有焦点)。
+    ///
+    /// 排除判定要用它 —— 见 `should_exclude`。
+    window_active: AtomicBool,
+    /// 最近一次成为前台的时刻(用来兜住「点击与置前台」的先后竞态)。
+    focus_at: Mutex<Option<Instant>>,
+    /// 因为「落在这个窗口上」被丢掉的点击次数(诊断用:让「为什么少」看得见)。
+    excluded_clicks: AtomicUsize,
     start: Mutex<Option<Instant>>,
     /// 最近一次「点自己界面上的按钮会不会被记成一次点击」自检的结果
     diag_result: Mutex<Option<serde_json::Value>>,
@@ -74,6 +82,9 @@ fn recorder() -> &'static Arc<Recorder> {
             recording: AtomicBool::new(false),
             tap_failed: AtomicBool::new(false),
             exclude: Mutex::new(None),
+            window_active: AtomicBool::new(true),
+            focus_at: Mutex::new(None),
+            excluded_clicks: AtomicUsize::new(0),
             start: Mutex::new(None),
             diag_result: Mutex::new(None),
             run_loop: Mutex::new(None),
@@ -88,6 +99,74 @@ fn recorder() -> &'static Arc<Recorder> {
 pub fn in_exclude(rect: &Option<[f64; 4]>, x: f64, y: f64) -> bool {
     // 判定只有一份 —— 见 `commands::native::in_exclude`。
     crate::commands::native::in_exclude(rect, x, y)
+}
+
+/// 「刚刚成为前台」还能算「点在自己身上」的宽限时间(毫秒)。
+///
+/// 为什么要这个宽限:用户点**自己窗口**上的按钮时,系统是**先**把点击交给
+/// 事件 tap、**后**才把本 App 置为前台的。判定那一刻 `active` 可能还是
+/// `false` ⇒ 不加宽限的话,「结束」按钮那一下会被当成外部点击录进去。
+pub const FOCUS_GRACE_MS: f64 = 500.0;
+
+/// 排除判定(**纯函数**,两仓同口径;C++ 侧同名同语义)。
+///
+/// - `in_rect` —— 点落在自己窗口的矩形内;
+/// - `active` —— 自己现在是**前台** App;
+/// - `focus_age_ms` —— 距上次成为前台过了多久(毫秒)。
+///
+/// **只在自己是前台时,落在自己窗口上的点击才算「点自己身上」。**
+///
+/// 为什么必须有 `active` 这一条(2026-10-26 用户判定:「录制功能为什么点击
+/// 多次只能录上两个」):光按几何位置排除是**错的** —— 自己的窗口可能压在
+/// 别的 App 上,用户在那个 App 里点到的坐标**恰好落在我们窗口的矩形内**,
+/// 却**不是**点在我们的界面上。纯几何判定会把这些点击统统丢掉
+/// (实测窗口摆在屏幕右侧 x=700..1220,在浏览器里点页面时大量点击被丢,
+///  最后只剩零星几条 —— **「2」不是上限,是落点位置**)。
+///
+/// `focus_age_ms` 的宽限期:点自己窗口的按钮时,「置前台」发生在点击**之后**,
+/// 判定那一刻 `active` 还没翻过来 ⇒ 宽限期内仍然算「点自己身上」。
+pub fn should_exclude(in_rect: bool, active: bool, focus_age_ms: f64) -> bool {
+    if !in_rect {
+        return false;
+    }
+    if active {
+        return true;
+    }
+    focus_age_ms <= FOCUS_GRACE_MS
+}
+
+/// 记下「本 App 现在是不是前台」。
+///
+/// 由 App 层在窗口 focus / blur 时调用(见 `lib.rs` 的窗口事件)。
+pub fn set_window_active(active: bool) {
+    let rec = recorder();
+    if active {
+        *rec.focus_at.lock().unwrap() = Some(Instant::now());
+    }
+    rec.window_active.store(active, Ordering::SeqCst);
+}
+
+/// 本 App 现在是不是前台。
+pub fn window_active() -> bool {
+    recorder().window_active.load(Ordering::SeqCst)
+}
+
+/// 距上次成为前台过了多久(毫秒);从来没在前台过 = 无穷大。
+fn focus_age_ms() -> f64 {
+    recorder()
+        .focus_at
+        .lock()
+        .unwrap()
+        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+        .unwrap_or(f64::INFINITY)
+}
+
+/// 因「落在这个窗口上」被丢掉的点击次数(诊断用)。
+///
+/// 让「为什么少」**看得见**:界面上会显示这个数,用户能自己核对
+/// 「我点的那些到底有多少被当成点自己身上丢掉了」。
+pub fn excluded_click_count() -> u64 {
+    recorder().excluded_clicks.load(Ordering::SeqCst) as u64
 }
 
 /// 由窗口的**物理**位置/尺寸算出排除矩形,换算成**逻辑点**、左上角为原点。
@@ -145,6 +224,7 @@ pub fn start_recording() -> Result<bool, String> {
     }
 
     rec.clicks.lock().unwrap().clear();
+    rec.excluded_clicks.store(0, Ordering::SeqCst);
     *rec.start.lock().unwrap() = Some(Instant::now());
     rec.tap_failed.store(false, Ordering::SeqCst);
 
@@ -170,9 +250,22 @@ pub fn start_recording() -> Result<bool, String> {
                         match etype {
                             CGEventType::LeftMouseDown => {
                                 let loc = event.location();
-                                let excluded =
-                                    in_exclude(&rec.exclude.lock().unwrap(), loc.x, loc.y);
-                                if !excluded {
+                                // 落在自己窗口的矩形内?
+                                let in_rect = {
+                                    let guard = rec.exclude.lock().unwrap();
+                                    in_exclude(&guard, loc.x, loc.y)
+                                };
+                                // **只在自己是前台时**才算「点自己身上」——
+                                // 否则会把「点在别的 App 上、坐标恰好落在我们窗口
+                                // 矩形内」的点击误丢(见 `should_exclude`)。
+                                let excluded = should_exclude(
+                                    in_rect,
+                                    rec.window_active.load(Ordering::SeqCst),
+                                    focus_age_ms(),
+                                );
+                                if excluded {
+                                    rec.excluded_clicks.fetch_add(1, Ordering::SeqCst);
+                                } else {
                                     let elapsed = rec
                                         .start
                                         .lock()
@@ -342,17 +435,35 @@ pub fn post_synthetic_click(x: f64, y: f64) -> bool {
     true
 }
 
+/// 自检专用:把前台状态**摆成**某个样子。
+///
+/// 自检要问「假如我们不是前台会怎样」,所以得能把状态摆过去。
+/// 只给 `diagnose_exclusion` 用 —— 正常流程里的前台状态只由窗口事件改。
+fn force_window_active(active: bool) {
+    let rec = recorder();
+    if active {
+        *rec.focus_at.lock().unwrap() = Some(Instant::now());
+    } else {
+        // 「从来没在前台过」⇒ 宽限期不适用
+        *rec.focus_at.lock().unwrap() = None;
+    }
+    rec.window_active.store(active, Ordering::SeqCst);
+}
+
 /// 自检:「点自己界面上的按钮,会不会被记成一次点击」。
 ///
-/// 做的是一组**对照**,同一个位置、同一个合成点击,只换排除矩形:
+/// 做的是一组**对照**,同一个位置、同一个合成点击,只换**排除矩形**和**前台状态**:
 /// ① 把排除矩形**关掉** → 这个点击**应该**被记下来
 ///    (证明事件监听确实收到了合成点击;没收到 = 这次测不了,不是"通过");
-/// ② 把排除矩形设成**当前窗口** → 这个点击**不应该**被记下来。
+/// ② 排除矩形 = 当前窗口,**并且我们假装是前台** → 这个点击**不应该**被记下来;
+/// ③ 排除矩形 = 同一个窗口,但**我们不是前台**(点在别的 App 上)→ 这个点击
+///    **应该**被记下来 —— **这条就是 2026-10-26「点多次只录上两个」的判据**。
 ///
 /// 返回:
-/// - `control`  = ①记下来的条数(正常 1;0 = 合成点击没被监听到,测不了)
-/// - `excluded` = ②记下来的条数(正常 0)
-/// - `posted`   = 合成点击有没有真的发出去(需要「辅助功能」权限)
+/// - `control`    = ①记下来的条数(正常 1;0 = 合成点击没被监听到,测不了)
+/// - `excluded`   = ②记下来的条数(正常 0)
+/// - `background` = ③记下来的条数(正常 1)
+/// - `posted`     = 合成点击有没有真的发出去(需要「辅助功能」权限)
 /// - `conclusive` = 这次自检**有没有结论**(control > 0 才有)
 pub fn diagnose_exclusion(rect: Option<[f64; 4]>, point: (f64, f64)) -> serde_json::Value {
     let rec = recorder();
@@ -367,8 +478,9 @@ pub fn diagnose_exclusion(rect: Option<[f64; 4]>, point: (f64, f64)) -> serde_js
     stop_recording();
     rec.clicks.lock().unwrap().clear();
 
-    // ② 实验组:排除矩形 = 当前窗口 —— 合成点击不应该被记下来
+    // ② 实验组:排除矩形 = 当前窗口,**并且我们是前台**(点自己界面上的按钮)
     set_exclude_rect(rect);
+    force_window_active(true);
     let _ = start_recording();
     thread::sleep(Duration::from_millis(120));
     let posted2 = post_synthetic_click(point.0, point.1);
@@ -378,10 +490,25 @@ pub fn diagnose_exclusion(rect: Option<[f64; 4]>, point: (f64, f64)) -> serde_js
     rec.clicks.lock().unwrap().clear();
     set_exclude_rect(rect);
 
+    // ③ 对照组:同一个窗口范围,但**我们不是前台**(点在别的 App 上)
+    //    → **应该**被记下来。这一条直接验「点多次只录上两个」是否修好了。
+    force_window_active(false);
+    let _ = start_recording();
+    thread::sleep(Duration::from_millis(120));
+    let posted3 = post_synthetic_click(point.0, point.1);
+    thread::sleep(Duration::from_millis(250));
+    let background = rec.clicks.lock().unwrap().len();
+    stop_recording();
+    rec.clicks.lock().unwrap().clear();
+
+    // 自检是「一次性诊断」,别把前台状态留在假的上面 —— 还原成真实值。
+    force_window_active(false);
+
     serde_json::json!({
         "control": control,
         "excluded": excluded,
-        "posted": posted1 && posted2,
+        "background": background,
+        "posted": posted1 && posted2 && posted3,
         "conclusive": control > 0,
         "rect": rect,
         "point": [point.0, point.1],
@@ -433,6 +560,23 @@ mod tests {
         assert!(!in_exclude(&rect, 150.0, 401.0));
         // 没有矩形(拿不到窗口位置)时一律不排除
         assert!(!in_exclude(&None, 150.0, 250.0));
+    }
+
+    #[test]
+    fn 只有自己是前台时才算点在自己身上() {
+        // 落在窗口矩形内 + 自己是前台 ⇒ 排除(点自己界面上的按钮)
+        assert!(should_exclude(true, true, 0.0));
+        // 落在窗口矩形内 + **自己不是前台** ⇒ **不排除**
+        // (点在别的 App 上、坐标恰好落在我们窗口矩形内 —— 那种点击必须录下来,
+        //  纯几何判定会把它误丢,这就是「点多次只录上两个」的根因)
+        assert!(!should_exclude(true, false, 10_000.0));
+        // 刚成为前台(点自己窗口的按钮时,置前台发生在点击之后)⇒ 仍然排除
+        assert!(should_exclude(true, false, 100.0));
+        // 宽限期一过就不再算「点自己身上」
+        assert!(!should_exclude(true, false, FOCUS_GRACE_MS + 1.0));
+        // 不在矩形内 ⇒ 一律不排除(不管前台不前台)
+        assert!(!should_exclude(false, true, 0.0));
+        assert!(!should_exclude(false, false, 0.0));
     }
 
     #[test]

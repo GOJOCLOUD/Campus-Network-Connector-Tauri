@@ -99,6 +99,9 @@ fn diag_report(app: tauri::AppHandle, info: serde_json::Value) {
                     "recording": commands::native::rec::is_recording(),
                     "recordingClicks": commands::native::rec::get_recording_clicks().len(),
                     "tapFailed": commands::native::rec::tap_failed(),
+                    // 因「落在这个窗口上」被丢掉的点击次数 ——
+                    // 让「为什么少」看得见(界面上也会显示这个数)。
+                    "recordingExcludedClicks": commands::native::rec::excluded_click_count(),
                     // 录制时的「排除矩形」(自身窗口的屏幕坐标范围)——
                     // 落在它里面的点击不记。没它就没法查
                     // "点自己界面上的按钮为什么被记成一次点击"。
@@ -580,6 +583,7 @@ pub fn run() {
             nativecmd::diagnose_recording_exclusion,
             nativecmd::is_recording,
             nativecmd::tap_failed,
+            nativecmd::excluded_click_count,
             commands::play::play_file,
             commands::play::play_data,
             commands::play::diagnose_playback_guard,
@@ -648,6 +652,18 @@ pub fn run() {
                         if let Some(rect) = nativecmd::window_exclude_rect(&handle) {
                             nativecmd::rec::set_exclude_rect(Some(rect));
                         }
+                    }
+                    // 窗口拿到/失去焦点 —— 排除判定要用它。
+                    //
+                    // **只在自己是前台时**,落在自己窗口上的点击才算「点自己身上」。
+                    // 光按几何位置排除是错的:自己的窗口可能压在别的 App 上,
+                    // 用户在那个 App 里点到的坐标**恰好落在我们窗口的矩形内**,
+                    // 那种点击会被误丢 —— 这就是「点多次只录上两个」的根因
+                    // (见 `commands/native/recording.rs` 的 `should_exclude`)。
+                    //
+                    // (Electron 版同口径:主进程监听窗口的 focus/blur 事件。)
+                    tauri::WindowEvent::Focused(focused) => {
+                        nativecmd::rec::set_window_active(*focused);
                     }
                     _ => {}
                 });

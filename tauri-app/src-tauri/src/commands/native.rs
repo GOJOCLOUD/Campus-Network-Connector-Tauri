@@ -410,6 +410,15 @@ pub fn tap_failed() -> bool {
     rec::tap_failed()
 }
 
+/// 因「落在这个窗口上」被丢掉的点击次数(诊断用)。
+///
+/// 让「为什么少」**看得见**:界面上会显示这个数,用户能自己核对
+/// 「我点的那些到底有多少被当成点自己身上丢掉了」。
+#[tauri::command]
+pub fn excluded_click_count() -> u64 {
+    rec::excluded_click_count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
