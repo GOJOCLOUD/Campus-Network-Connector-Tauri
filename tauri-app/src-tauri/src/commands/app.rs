@@ -132,6 +132,33 @@ fn random_hex(n: usize) -> String {
     hex::encode(buf)
 }
 
+/// 从 `ioreg` 的输出里取 `IOPlatformUUID` 的**值**。
+///
+/// 单独拆出来是为了能单测 —— 这个解析以前**取错了**:
+/// 它从 `"IOPlatformUUID"` 这个**键名**里切,结果拿到的是字面量
+/// `"IOPlatformUUID"`,而不是后面 `=` 号右边的 UUID。
+/// 后果:所有 Mac 算出来的机器指纹**完全一样**(那不是设备绑定),
+/// 而且和 Electron 版的算法对不上 ⇒ 两个 App 共享状态时会互相把对方的试用作废。
+///
+/// ioreg 的输出长这样:
+/// ```
+///   "IOPlatformUUID" = "D5F65078-634C-5658-9DB2-1CB8BF276046"
+/// ```
+pub fn parse_io_platform_uuid(text: &str) -> Option<String> {
+    let idx = text.find("\"IOPlatformUUID\"")?;
+    let rest = &text[idx..];
+    // 找 "=" —— 值在等号右边
+    let eq = rest.find('=')?;
+    let after_eq = rest[eq + 1..].trim_start();
+    let quoted = after_eq.strip_prefix('"')?;
+    let end = quoted.find('"')?;
+    let uuid = &quoted[..end];
+    if uuid.is_empty() {
+        return None;
+    }
+    Some(uuid.to_string())
+}
+
 /// 机器指纹：macOS 的 IOPlatformUUID。
 fn machine_fingerprint(app: &AppHandle) -> String {
     if let Ok(out) = std::process::Command::new("/usr/sbin/ioreg")
@@ -139,17 +166,8 @@ fn machine_fingerprint(app: &AppHandle) -> String {
         .output()
     {
         let text = String::from_utf8_lossy(&out.stdout);
-        if let Some(idx) = text.find("\"IOPlatformUUID\"") {
-            let rest = &text[idx..];
-            if let Some(a) = rest.find('"') {
-                let rest2 = &rest[a + 1..];
-                if let Some(b) = rest2.find('"') {
-                    let uuid = &rest2[..b];
-                    if !uuid.is_empty() {
-                        return format!("darwin:{}", uuid);
-                    }
-                }
-            }
+        if let Some(uuid) = parse_io_platform_uuid(&text) {
+            return format!("darwin:{}", uuid);
         }
     }
     format!("fallback:{}", get_install_id(app).unwrap_or_default())
@@ -218,24 +236,55 @@ fn read_sealed_state_file(fp: &PathBuf) -> Option<ActivationState> {
     serde_json::from_str::<ActivationState>(&payload).ok()
 }
 
+/// 这份状态是不是**本机**的?
+///
+/// 密封密钥是从 `machineHash` 派生的 ⇒ 别的机器写的状态在这台机器上
+/// 「解得开但不该认」。旧版本还有个更糟的情况:指纹解析取错,
+/// 所有 Mac 的 machineHash 一样 ⇒ 那种状态在任何 Mac 上都成立。
+///
+/// 所以这里要求 `machineHash` 与本机一致,否则**当作没有**(重新开始)。
+fn is_same_machine(
+    mh_cache: &mut Option<String>,
+    app: &AppHandle,
+    st: &ActivationState,
+) -> bool {
+    if st.machine_hash.is_empty() {
+        // 没有 machineHash 的老状态:先收下,写盘时会补上本机的值
+        return true;
+    }
+    if mh_cache.is_none() {
+        *mh_cache = Some(machine_hash(app));
+    }
+    mh_cache.as_deref() == Some(st.machine_hash.as_str())
+}
+
 fn read_activation_state(app: &AppHandle) -> ActivationState {
+    let mut mh_cache: Option<String> = None;
     // ① 自己的主文件(密封)
     if let Ok(fp) = license_store_file(app) {
         if let Some(st) = read_sealed_state_file(&fp) {
-            return st;
+            if is_same_machine(&mut mh_cache, app, &st) {
+                return st;
+            }
         }
     }
     // ② 共享镜像(密封)—— 与 Electron 版**同一个文件**
     if let Ok(fp) = mirror_license_file(app) {
         if let Some(st) = read_sealed_state_file(&fp) {
-            return st;
+            if is_same_machine(&mut mh_cache, app, &st) {
+                return st;
+            }
         }
     }
     // ③ 旧版**明文**文件:读到就**立刻迁成密封**,并把明文删掉
     //    —— 以后不再落明文。
     if let Ok(fp) = activation_state_file(app) {
         if let Ok(raw) = fs::read_to_string(&fp) {
-            if let Ok(st) = serde_json::from_str::<ActivationState>(&raw) {
+            if let Ok(mut st) = serde_json::from_str::<ActivationState>(&raw) {
+                // 旧文件里的 machineHash 可能是**旧版本算错**的那个值 ⇒ 换成本机的真值。
+                // (里面的激活码绑定的是那个旧口径的设备 id,而那不是设备绑定 ——
+                //  旧值在所有 Mac 上都一样,所以它不会再通过校验,需要重新激活。)
+                st.machine_hash = machine_hash(app);
                 let _ = write_activation_state(app, &st);
                 return st;
             }
@@ -995,6 +1044,60 @@ pub fn migrate_electron_data(app: &AppHandle) {
             merge_missing_settings(&src_settings, &our_dir.join("settings.json"), &dst_dir);
         }
         let _ = fs::write(&marker, now_ms().to_string());
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    /// ioreg 的真实输出形状(截一段)。
+    const IOREG_SAMPLE: &str = r#"+-o MacBookPro16,1
+  {
+    "IOPlatformSerialNumber" = "C02XXXXX"
+    "IOPlatformUUID" = "D5F65078-634C-5658-9DB2-1CB8BF276046"
+    "model" = <"MacBookPro16,1">
+  }
+"#;
+
+    /// **回归**:取到的是 `=` 右边的**值**,不是键名。
+    ///
+    /// 旧实现是从 `"IOPlatformUUID"` 这个键名里切 ⇒ 拿到字面量
+    /// `"IOPlatformUUID"` ⇒ 所有 Mac 的机器指纹一模一样(不是设备绑定),
+    /// 而且和 Electron 版的算法对不上。
+    #[test]
+    fn 机器指纹取到的是_uuid_的值而不是键名() {
+        let uuid = parse_io_platform_uuid(IOREG_SAMPLE).expect("应该能取到 UUID");
+        assert_eq!(uuid, "D5F65078-634C-5658-9DB2-1CB8BF276046");
+        assert_ne!(
+            uuid, "IOPlatformUUID",
+            "取成了键名 —— 这就是旧实现那个 bug:所有 Mac 会算出同一个指纹"
+        );
+    }
+
+    /// 取不到就返回 None(而不是硬凑一个值出来)。
+    #[test]
+    fn 取不到_就返回_none() {
+        assert!(parse_io_platform_uuid("").is_none());
+        assert!(parse_io_platform_uuid("\"model\" = <\"MacBookPro16,1\">").is_none());
+        assert!(parse_io_platform_uuid("\"IOPlatformUUID\" = \"\"").is_none());
+    }
+
+    /// 两个 App 必须算出**同一个**机器指纹 —— 否则共享状态会互相把对方的试用作废。
+    #[test]
+    fn 指纹与_electron_同口径() {
+        // Electron 版 main.js:getMachineFingerprint() = `darwin:${IOPlatformUUID}`
+        //              getMachineHash()      = sha256(那个串)
+        let uuid = parse_io_platform_uuid(IOREG_SAMPLE).unwrap();
+        let fingerprint = format!("darwin:{}", uuid);
+        let hash = sha256_hex(fingerprint.as_bytes());
+        assert_eq!(hash.len(), 64);
+        // 固定值:和 Electron 版在**同一台机器**上算出来的必须一样
+        assert_eq!(
+            hash,
+            "abf39618cfb894a5333ddec35de31a76d8554f2e30e68246b4a564e0698f100b",
+            "机器指纹和 Electron 口径对不上"
+        );
     }
 }
 

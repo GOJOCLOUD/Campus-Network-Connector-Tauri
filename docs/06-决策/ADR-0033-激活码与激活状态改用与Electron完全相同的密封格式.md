@@ -34,6 +34,10 @@
 **兼容**:校验时**两个口径都认**(`accepted_device_ids`)——
 按旧口径签发的既有码在 Tauri 上仍然有效,**不必作废**。
 
+> ⚠️ **但旧口径不能继续认了** —— 见下面「四·机器指纹原来取错了」。
+> 旧口径算出来的「设备 id」在**所有 Mac 上都是同一个值**(那不是设备绑定),
+> 继续认它等于「谁拿到那张码谁都能用」。
+
 ### 二、本地存储改成和 Electron 同一套:HMAC 信封 + 主副双写
 
 | 项 | Electron | Tauri(现在) |
@@ -50,6 +54,42 @@
 > 状态 JSON 的**字段名、字段顺序、类型**都必须和 Electron 的
 > `normalizeActivationState` 一致 —— 序列化结果逐字节相同,两边才能互相解开。
 > Rust 的 `serde` 按**声明顺序**输出字段,所以结构体是照着那个顺序写的。
+
+### 四、机器指纹原来取错了(2026-10-26 实机复核时发现)
+
+装上新版、两个 App 真跑一遍之后发现:**共享状态里两个 App 的 `trialUsed` 不一致**
+(Tauri false / Electron true)—— 这说明**两边算出来的机器指纹不一样**。
+
+查下来是 Tauri 的指纹解析**取错了**:
+
+```rust
+// 旧实现:从 ""IOPlatformUUID"" 这个**键名**里切
+let rest = &text[idx..];              // "IOPlatformUUID" = "D5F65078-…"
+let rest2 = &rest[a + 1..];           // IOPlatformUUID" = "D5F65078-…
+let uuid = &rest2[..b];               // ← 拿到的是 "IOPlatformUUID" 这个**键名**
+```
+
+ioreg 的输出是 `"IOPlatformUUID" = "D5F65078-…"`,值在 `=` **右边**。
+旧代码从键名里切 ⇒ 拿到的永远是字面量 `"IOPlatformUUID"`。
+
+后果有两条,都不轻:
+
+1. **旧口径的「设备 id」在所有 Mac 上都是同一个值** ——
+   `sha256(salt + ":darwin:IOPlatformUUID")` 是个常数,
+   **按它签发的激活码在任何 Mac 上都能用** ⇒ 那根本不是设备绑定。
+2. **与 Electron 的算法对不上** ⇒ 共享状态下,
+   每个 App 看到对方写的 `machineHash` 都跟自己算的对不上
+   ⇒ **互相把对方的试用作废**(`state.machineHash !== machineHash` ⇒ 试用作废)。
+
+**修**:
+
+- 指纹解析拆成 `parse_io_platform_uuid()`(能单测),从 `=` 右边取**值**;
+- 状态里的 `machineHash` 与本机不一致的,**不认**(别的机器写的、或旧版本算错的值)
+  ⇒ 重新开始,而不是把别人的状态当自己的;
+- 旧明文文件迁移时,把 `machineHash` 换成本机的真值。
+
+**因此旧口径不再被接受**:那个值不是设备绑定,留着就是后门。
+按旧口径签发的码在 Tauri 上需要**重新激活**。
 
 ### 三、快照补齐 + 同口径的状态机
 
@@ -93,6 +133,8 @@ HMAC-SHA256(RFC 2104)就十几行,自己写还能用 **RFC 4231 的标准测试�
 | 本地激活状态 | **明文 JSON**,谁都能改 | **HMAC 信封**,改一个字节就解不开 |
 | 激活状态文件位置 | `activation-state.json` | `.license-store` + 共享镜像 `.cnc-license/.state` |
 | 旧明文文件 | 一直在 | **读一次即迁走并删除** |
+| 机器指纹 | **取成了键名** ⇒ 所有 Mac 一样 | **取到 UUID 的值** ⇒ 与 Electron 同口径 |
+| 共享状态下两个 App | **互相把对方的试用作废** | 不再互相作废 |
 | 快照字段 | 少 3 个 | 与 Electron 一致 |
 | 换机/改系统时间 | 不作废试用 | **试用作废**(与 Electron 同口径) |
 
@@ -112,3 +154,8 @@ HMAC-SHA256(RFC 2104)就十几行,自己写还能用 **RFC 4231 的标准测试�
 - [x] 旧明文 `activation-state.json` 读一次即迁成密封并删除
 - [x] 快照补 `firstSeenAt` / `lastSeenAt` / `clockRollbackDetected`
 - [x] 设备 id 为空时**不拿「空串的 sha256 前 24 位」**当通行证(那是个谁都能算出来的固定值)
+- [x] **机器指纹解析的 bug 已修**:`parse_io_platform_uuid` 拆出来单测,
+      取到的是 UUID 的**值**而不是键名(3 个新用例)
+- [x] 状态 `machineHash` 与本机不符的**不认**(别的机器/旧坏值 ⇒ 重新开始)
+- [x] 实机复核:两个 App 写出的状态**设备 UUID 一致**、machineHash 一致、
+      不会互相把对方的试用作废
