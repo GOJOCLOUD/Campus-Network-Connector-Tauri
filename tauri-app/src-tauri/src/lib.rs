@@ -37,7 +37,7 @@ fn diag_report(app: tauri::AppHandle, info: serde_json::Value) {
                     "level": native_window_level(&app),
                 }),
             );
-            // 全局快捷键:注册成功没有(Electron 版有 ⌃S / ⌃⇧D 两个)
+            // 全局快捷键:注册成功没有(Electron 版有 ⌃S / ⌃D 两个)
             // macOS 是自己监听事件(见 native::hotkey),那边还有 tap 的状态;
             // 其它平台是系统的全局热键。
             #[cfg(target_os = "macos")]
@@ -517,12 +517,23 @@ pub fn run() {
                 let _ = w.set_focus();
             }
         }))
-        // 全局快捷键:⌃S 默认执行 / ⌃⇧D 剪贴板直输(macOS)。
+        // 全局快捷键:⌃S 默认执行 / ⌃D 剪贴板直输(macOS)。
         // 快捷键走的是**后端**这条路 —— 界面没打开时也要能用。
         .plugin(tauri_plugin_global_shortcut::Builder::new()
             .with_handler(|app, shortcut, event| {
                 if event.state != tauri_plugin_global_shortcut::ShortcutState::Pressed {
                     return;
+                }
+                // **latch(触发许可)**:触发一次就被消费掉,必须松开 Control 再重新按住。
+                // 规则定义在 `native::hotkey_core::Latch`,与 Electron 版**同口径**。
+                //
+                // ⚠️ 观察器没起来时**不碰 latch**(维持旧行为:按住 Ctrl 连按会连着触发)。
+                // 否则 latch 会卡在"锁着" ⇒ 快捷键只work第一次,之后就再也不响了。
+                #[cfg(target_os = "macos")]
+                {
+                    if nativecmd::hotkey::is_alive() && !nativecmd::hotkey::try_fire() {
+                        return;
+                    }
                 }
                 let id = shortcut.id();
                 if id == shortcut_id(SHORTCUT_DEFAULT_EXECUTE) {
@@ -702,29 +713,38 @@ pub fn run() {
                     commands::play::set_guard_check(result);
                 });
             }
-            // 注册全局快捷键。
+            // 注册全局快捷键 —— **两个平台都走系统的全局热键**
+            // (2026-10-26 起 macOS 线也走这条;见 ADR-0024)。
             //
-            // - **macOS**:自己用事件监听实现(见 `native::hotkey`)。
-            //   系统的全局热键要求修饰键**一模一样**:手上多带一个 Fn/⌥ 就对不上,
-            //   按键没被吃掉 → 那个 D 就漏进了当前应用("多打出一个 D"),
-            //   同时动作也不执行(看起来就是"快捷键失灵")。
-            //   自己监听:匹配只看"有没有 Control",并把按键吃掉,被系统禁用还能重建。
-            // - **Windows**:用系统的全局热键(那边没有输入源切换这套打法,
+            // - **macOS**:Carbon `RegisterEventHotKey`。和 Electron 版的
+            //   `globalShortcut.register('Ctrl+S' / 'Ctrl+D')` 是同一条路 ——
+            //   系统维护一张全局热键表,先注册先得,后来者注册**失败**(而不是"抢到")。
+            //   2026-10-26 之前 macOS 线是自己用事件 tap 监听(为了"只看有没有
+            //   Control"的宽松匹配 + 把按键吃掉);现在按用户口径「主流怎么做,
+            //   我就怎么做」改成登记式。**收益:不再依赖「辅助功能」权限**
+            //   (登记式本身不依赖它)—— 这解掉了「重装 App ⇒ 授权作废 ⇒
+            //   快捷键整个失灵」这个卡点。代价见 ADR-0024 的「代价」段。
+            // - **Windows**:系统的全局热键(那边没有输入源切换这套打法,
             //   ⌃S 走同一条路)。
+            // macOS 的 **latch** 需要知道 Control 什么时候松开 ⇒ 只读观察器。
+            //
+            // ⚠️ 顺序很重要:**观察器先起来**,再登记热键 ——
+            // 否则热键先触发一次就把 latch 消费掉了,而观察器还没在跑 ⇒
+            // latch 卡在"锁着" ⇒ 快捷键再也不响。
             #[cfg(target_os = "macos")]
             {
-                match nativecmd::hotkey::start(app.handle().clone()) {
+                match nativecmd::hotkey::start_control_watch() {
                     Ok(_) => nativecmd::hotkey::set_expected(true),
-                    Err(e) => eprintln!("[shortcut] 快捷键监听启动失败: {}", e),
+                    Err(e) => eprintln!("[shortcut] Control 边沿只读监听启动失败: {}", e),
                 }
                 // 启动参数带 `--diag-hotkey-trigger` 时,跑一次
-                // 「按一次快捷键会不会把 App 崩掉」的自检。
+                // 「按一次快捷键会不会把 App 搞崩」的自检。
                 //
                 // 平时**不跑** —— 它会往自己身上发一次 ⌃S。
                 // 要查这件事时再手动带这个参数启动。
                 if std::env::args().any(|a| a == "--diag-hotkey-trigger") {
                     std::thread::spawn(move || {
-                        // 等 tap 建好
+                        // 等观察器建好
                         std::thread::sleep(std::time::Duration::from_millis(1500));
                         let result = nativecmd::hotkey::diagnose_hotkey_trigger()
                             .unwrap_or_else(|e| serde_json::json!({ "error": e }));
@@ -733,7 +753,6 @@ pub fn run() {
                     });
                 }
             }
-            #[cfg(not(target_os = "macos"))]
             register_global_shortcuts(app.handle());
             // macOS:菜单(⌘Q 退出 / 编辑菜单)与窗口层级(screen-saver)
             #[cfg(target_os = "macos")]
@@ -781,11 +800,14 @@ pub fn run() {
         });
 }
 
-/// 注册全局快捷键(系统的全局热键 —— 只有非 macOS 平台用)。
+/// 注册全局快捷键(**系统的全局热键** —— 两个平台都在这条路上)。
 ///
-/// macOS 走的是 `native::hotkey` 自己监听事件(匹配更宽松、能吃掉按键);
-/// 这里的实现给 Windows 用。
-#[cfg(not(target_os = "macos"))]
+/// - **macOS**:Carbon `RegisterEventHotKey`(2026-10-26 起走这条)。
+/// - **Windows**:系统的全局热键(那边没有输入源切换这套打法,⌃S 走同一条路)。
+///
+/// ⚠️ 系统维护的是一张**全局热键表**:先注册先得,后来者注册**失败**
+/// (返回 `Err`)—— 不存在"抢夺"。别的软件**应用内**的同名快捷键不在这张表里
+/// ⇒ 各走各的,不打架。
 fn register_global_shortcuts(app: &tauri::AppHandle) {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
@@ -814,25 +836,24 @@ fn register_global_shortcuts(app: &tauri::AppHandle) {
 /// 快捷键的组合键字符串。
 ///
 /// ⚠️ **必须写 `Control`,不能写 `CmdOrControl`**:
-/// Electron 版注册的是 `globalShortcut.register('Ctrl+S' / 'Ctrl+Shift+D')`
-/// —— 也就是 **⌃S / ⌃⇧D**。
+/// Electron 版注册的是 `globalShortcut.register('Ctrl+S' / 'Ctrl+D')`
+/// —— 也就是 **⌃S / ⌃D**。
 /// 而 `CmdOrControl` 在 macOS 上会被解析成 **⌘(Command)**(global-hotkey 的
 /// `CMDORCONTROL` 在 macOS 分支映射到 `Modifiers::SUPER`),
 /// 结果就是:系统里监听的是 ⌘D,用户按 ⌃D **什么都不会发生**。
 ///
 /// `Control` 在所有平台都是 Control,和 Electron 版完全同口径。
 const SHORTCUT_DEFAULT_EXECUTE: &str = "Control+S";
-/// **⌃⇧D**(2026-10-25 用户口径:「你不要用 ctrl+D 了,直接 ctrl+shift+D 吧」)。
+/// **⌃D**(2026-10-26 用户口径:「还原成 ctrl+D,容错大一点儿」)。
 ///
-/// 换键的原因:⌃D 在普通软件里常常是「**退出软件**」那一族动作,
-/// 抢它容易和别人打架(抢不到 ⇒ 快捷键直接失灵)。
-/// ⌃⇧D 几乎没人用 ⇒ 抢到的概率高得多。
+/// 只要 **Control**,**不要 Shift** —— 少一个必须同时按下的键 = 容错变大
+/// (⌃⇧D 要三根手指同时按,时间点很难完全重合)。
 ///
-/// ⚠️ 2026-10-23 用户曾要求「不要 Shift」(三根手指太别扭),
-/// **2026-10-25 改了口径**:三个键(⌃⇧D)一起按才算,
-/// 并且判定放宽成「在一定时间内按下即可、顺序不限」
-/// (见 `hotkey_core::StickyModifiers`)。
-const SHORTCUT_PASTE: &str = "Control+Shift+D";
+/// 之前是 **⌃⇧D**(2026-10-25 口径「你不要用 ctrl+D 了,直接 ctrl+shift+D 吧」):
+/// 当时的理由是"⌃D 在别的软件里常常是退出软件那一族动作,抢它容易打架"。
+/// 2026-10-26 更正:别的软件的 ⌃D 是**它自己应用内**的快捷键,
+/// **不占系统全局热键表** ⇒ 各走各的,不打架(详见 ADR-0024)。
+const SHORTCUT_PASTE: &str = "Control+D";
 
 /// 把组合键字符串解析成插件的 Shortcut。
 fn parse_shortcut(key: &str) -> Option<tauri_plugin_global_shortcut::Shortcut> {
@@ -850,7 +871,7 @@ mod shortcut_tests {
     use super::*;
     use tauri_plugin_global_shortcut::Modifiers;
 
-    /// 快捷键必须与 Electron 版**同口径**:⌃S / ⌃⇧D(Control),不是 ⌘(Command)。
+    /// 快捷键必须与 Electron 版**同口径**:⌃S / ⌃D(Control),不是 ⌘(Command)。
     ///
     /// 这条写死过:写成了 `CmdOrControl+Shift+D`,在 macOS 上被解析成 ⌘,
     /// 用户按(当时的)⌃⇧D 全程没反应 —— 而且"注册成功"的日志看起来一切正常。
@@ -872,17 +893,17 @@ mod shortcut_tests {
         }
     }
 
-    /// **⌃⇧D 必须带 Shift**(2026-10-25 用户口径:「直接 ctrl+shift+D 吧」),
-    /// 而 **⌃S 不带**(默认执行还是老样子)。
+    /// **⌃D 不带 Shift**(2026-10-26 用户口径:「还原成 ctrl+D,容错大一点儿」),
+    /// **⌃S 也不带**(默认执行还是老样子)。
     ///
-    /// 这条防的是「有人把 Shift 又去掉」—— 那会让 ⌃D 又变回
-    /// 「别的软件里的退出键」,抢键冲突的老问题原样回来。
+    /// 少一个必须同时按下的键 = 容错变大 ⇒ 这两个都只认 **Control**。
+    /// 这条防的是「有人又把 Shift 加回来」—— 那会退回 2026-10-25 的 ⌃⇧D。
     #[test]
-    fn 剪贴板直入是Control加Shift() {
+    fn 剪贴板直入只要Control不带Shift() {
         let paste = parse_shortcut(SHORTCUT_PASTE).unwrap();
         assert!(
-            paste.mods.contains(Modifiers::SHIFT),
-            "⌃⇧D 必须带 Shift,实际 mods={:?}",
+            !paste.mods.contains(Modifiers::SHIFT),
+            "⌃D 不该带 Shift(要的是容错大),实际 mods={:?}",
             paste.mods
         );
         let execute = parse_shortcut(SHORTCUT_DEFAULT_EXECUTE).unwrap();
@@ -891,5 +912,11 @@ mod shortcut_tests {
             "⌃S(默认执行)不该带 Shift,实际 mods={:?}",
             execute.mods
         );
+    }
+
+    /// **⌃D 就是 `Control+D`** —— 键位本身钉死,防止有人手滑写成别的。
+    #[test]
+    fn 剪贴板直入的键位是Control加D() {
+        assert_eq!(SHORTCUT_PASTE, "Control+D");
     }
 }

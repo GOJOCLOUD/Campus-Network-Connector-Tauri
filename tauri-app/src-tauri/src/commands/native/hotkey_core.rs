@@ -84,7 +84,7 @@ impl Hotkey {
     pub fn label(&self) -> &'static str {
         match self {
             Hotkey::Execute => "⌃S",
-            Hotkey::Paste => "⌃⇧D",
+            Hotkey::Paste => "⌃D",
         }
     }
 }
@@ -100,6 +100,14 @@ impl Hotkey {
 /// - 不认 Command / Windows 键 —— 界面文案写的就是 `Control+…`,以它为准;
 /// - 其余修饰键(Alt 之类)一律忽略。
 ///
+/// ## 键位(2026-10-26 用户口径)
+///
+/// > 「还原成 ctrl+D,容错大一点儿」
+///
+/// ⇒ **⌃D** = 剪贴板直入(只要 Control,**不要 Shift**);
+/// **⌃S** = 默认执行(回放)。
+/// 少一个必须同时按下的键 = 容错变大(⌃⇧D 要三根手指同时按)。
+///
 /// 拆成纯函数是为了让单测**不碰系统**。
 pub fn match_hotkey(key: PrimaryKey, mods: u8) -> Option<Hotkey> {
     if mods & MOD_CONTROL == 0 {
@@ -107,18 +115,9 @@ pub fn match_hotkey(key: PrimaryKey, mods: u8) -> Option<Hotkey> {
     }
     match key {
         PrimaryKey::S => Some(Hotkey::Execute),
-        // **⌃⇧D**(2026-10-25 用户口径:「你不要用 ctrl+D 了,直接 ctrl+shift+D 吧」)
-        // ⇒ Control 之外**还要 Shift**。
-        //
-        // 「此刻必须按住 Shift」太挑人(三个手指按下三个键的时间点不可能完全重合),
-        // 容错由 [`StickyModifiers`] 兜:Shift 在窗口内**按下过**也算数。
-        PrimaryKey::D => {
-            if mods & MOD_SHIFT == 0 {
-                None
-            } else {
-                Some(Hotkey::Paste)
-            }
-        }
+        // **⌃D**(2026-10-26 用户口径:「还原成 ctrl+D,容错大一点儿」)
+        // ⇒ 只要 Control。**多带一个 Shift 也照样触发**(容错)。
+        PrimaryKey::D => Some(Hotkey::Paste),
         PrimaryKey::Other => None,
     }
 }
@@ -201,7 +200,7 @@ impl StickyModifiers {
 /// > 「触发之后 Ctrl+D 整个按键就不再会继续影响它了,
 /// > 除非下一次重新按住 Ctrl,再点击相应的字母」
 ///
-/// (2026-10-25 起剪贴板直入的键改成了 **⌃⇧D**,规则本身不变。)
+/// (2026-10-26 起剪贴板直入的键是 **⌃D**,规则本身不变。)
 ///
 /// 也就是说:**触发一次就被"消费掉"** —— 之后 Control 还按着、字母再按
 /// 也不触发;**必须松开 Control 再重新按住**,才重新武装。
@@ -255,12 +254,26 @@ impl Latch {
     /// 返回 `None` = 不触发(没匹配上,或者还锁着)。
     pub fn try_fire(&mut self, matched: Option<Hotkey>) -> Option<Hotkey> {
         let hotkey = matched?;
-        if !self.armed {
+        if !self.try_fire_any() {
             return None;
+        }
+        Some(hotkey)
+    }
+
+    /// 试一次触发(**不关心命中的是哪个快捷键**)。
+    ///
+    /// 登记式的全局热键是在**回调里**才知道命中了哪个键 ⇒ latch 只需要
+    /// 「能不能触发」这一个答案。
+    ///
+    /// 返回 `true` = 允许触发(这次许可已被消费掉);
+    /// `false` = 还锁着(Control 一直没松开)⇒ 不触发。
+    pub fn try_fire_any(&mut self) -> bool {
+        if !self.armed {
+            return false;
         }
         self.armed = false;
         self.blocked = true;
-        Some(hotkey)
+        true
     }
 
     /// 当前是不是允许触发(诊断用)。
@@ -363,23 +376,25 @@ mod tests {
 
     // ── 判定 ───────────────────────────────────────────────────────
 
-    /// ⌃S 只要 Control;**⌃⇧D 要 Control + Shift**(2026-10-25 改口径)。
+    /// ⌃S 只要 Control;**⌃D 也只要 Control**(2026-10-26 改口径)。
     #[test]
     fn 认得出两个快捷键() {
         assert_eq!(match_hotkey(PrimaryKey::S, CTRL), Some(Hotkey::Execute));
+        assert_eq!(match_hotkey(PrimaryKey::D, CTRL), Some(Hotkey::Paste));
+        // 多带一个 Shift 也照样命中(容错)。
         assert_eq!(
             match_hotkey(PrimaryKey::D, SHIFT | CTRL),
             Some(Hotkey::Paste)
         );
     }
 
-    /// **⌃D(光 Control)不再触发** —— 剪贴板直入改成 **⌃⇧D**。
+    /// **⌃D(光 Control)照样触发** —— 剪贴板直入是 **⌃D**。
     ///
-    /// 用户原话(2026-10-25):「你不要用 ctrl+D 了,直接 ctrl+shift+D 吧」。
-    /// 光按 ⌃D 时那个 D 必须**漏给前台应用**(它是普通输入,不是快捷键)。
+    /// 用户原话(2026-10-26):「还原成 ctrl+D,容错大一点儿」。
+    /// 少一个必须同时按下的键(Shift)= 容错变大。
     #[test]
-    fn 光Control的D不再触发() {
-        assert_eq!(match_hotkey(PrimaryKey::D, CTRL), None);
+    fn 光Control的D照样触发() {
+        assert_eq!(match_hotkey(PrimaryKey::D, CTRL), Some(Hotkey::Paste));
     }
 
     /// ⌃S **多带一个 Shift 也照样触发**(容错),但**光有 Shift 不算**。
@@ -418,7 +433,7 @@ mod tests {
         assert_eq!(
             match_hotkey(PrimaryKey::D, mods),
             Some(Hotkey::Paste),
-            "窗口内的 ⌃⇧D 应该触发"
+            "窗口内的 ⌃D 应该触发"
         );
     }
 
@@ -604,10 +619,10 @@ mod tests {
             find_pending_hotkey(&pressed, to_primary, CTRL, now, WINDOW),
             Some((b'S', Hotkey::Execute))
         );
-        // D 同理(⌃⇧D:Control 之外还要 Shift)
+        // D 同理(⌃D:只要 Control)
         let pressed_d = vec![(b'D', now)];
         assert_eq!(
-            find_pending_hotkey(&pressed_d, to_primary, SHIFT | CTRL, now, WINDOW),
+            find_pending_hotkey(&pressed_d, to_primary, CTRL, now, WINDOW),
             Some((b'D', Hotkey::Paste))
         );
     }

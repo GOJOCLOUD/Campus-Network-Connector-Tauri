@@ -1,0 +1,170 @@
+/**
+ * 全局快捷键的**接线**不变量(静态检查)。
+ *
+ * ## 要盯住的行为
+ *
+ * 2026-10-26 用户口径:
+ * > 「还原成 ctrl+D,容错大一点儿」
+ * > 「主流怎么做,我就怎么做」
+ *
+ * ⇒ 键位是 **⌃S / ⌃D**;触发走**向系统登记**的全局热键
+ *   (Carbon `RegisterEventHotKey`,与 Electron 版的 `globalShortcut.register`
+ *   同一条路)。
+ *
+ * ## 为什么要有这条
+ *
+ * 快捷键这一层同时有三段:
+ *
+ *   登记(系统全局热键表) ──→ latch(触发许可) ──→ 动作(回放 / 剪贴板直入)
+ *
+ * 前面那些用例各自只验一段:Rust 单测验的是**判定与 latch 状态机**本身对不对。
+ * 但**中间那根线**没人验 —— 比如:
+ *   - `register_global_shortcuts` 还带着 `#[cfg(not(target_os = "macos"))]`
+ *     ⇒ macOS 上压根没登记 ⇒ 按什么都没反应;
+ *   - 插件的 handler 没过 latch ⇒ 按住 Ctrl 连按会连着回放(往屏幕上乱点);
+ *   - 只读观察器没起来 ⇒ latch 卡在"锁着" ⇒ 快捷键只work第一次;
+ *   - tap 写成了**主动**的(`Default`)⇒ 又依赖上「辅助功能」权限,
+ *     而本机 ad-hoc 签名重装后授权会作废 ⇒ 整个失灵。
+ *
+ * 所以这条用例查的是**接线**:
+ *   ① 键位是 `Control+S` / `Control+D`,**不是** `Control+Shift+D`;
+ *   ② macOS 也走登记式(那条 cfg 限制不能还在);
+ *   ③ 插件 handler 真的过了 latch;
+ *   ④ Control 边沿观察器是 **ListenOnly**(不依赖辅助功能权限);
+ *   ⑤ 判定:⌃D **只要 Control**。
+ *
+ * 全部是**静态**检查 —— 不装 App、不需要「辅助功能」权限、秒级出结果。
+ */
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const ROOT = path.resolve(__dirname, '..', '..');
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+const libRs = read('tauri-app/src-tauri/src/lib.rs');
+const hotkeyRs = read('tauri-app/src-tauri/src/commands/native/hotkey.rs');
+const coreRs = read('tauri-app/src-tauri/src/commands/native/hotkey_core.rs');
+const appJsx = read('src/App.jsx');
+const guideJsx = read('src/panels/PermissionGuide.jsx');
+
+test('键位是 Control+S / Control+D', () => {
+  assert.match(
+    libRs,
+    /const SHORTCUT_DEFAULT_EXECUTE:\s*&str\s*=\s*"Control\+S";/,
+    '默认执行不是 Control+S'
+  );
+  assert.match(
+    libRs,
+    /const SHORTCUT_PASTE:\s*&str\s*=\s*"Control\+D";/,
+    '剪贴板直入不是 Control+D —— 2026-10-26 起键位是 ⌃D(只要 Control)'
+  );
+  assert.ok(
+    !/const SHORTCUT_PASTE:\s*&str\s*=\s*"Control\+Shift\+D";/.test(libRs),
+    '剪贴板直入还是 Control+Shift+D —— 那是 2026-10-25 的旧键位'
+  );
+});
+
+test('macOS 也走登记式(那条 cfg 限制不能还在)', () => {
+  // `register_global_shortcuts` 之前是 `#[cfg(not(target_os = "macos"))]` ——
+  // macOS 走的是自己的事件 tap。现在两平台都登记 ⇒ 这条限制必须去掉,
+  // 否则 macOS 上**压根没登记** ⇒ 按什么都没反应。
+  //
+  // ⚠️ 盯的是**函数定义前面**有没有那条 cfg(不是「文件里出现过 cfg」)——
+  // 反向写过一次,结果变异在 cfg 之后时判据是绿的(变异自检真的漏过一次)。
+  assert.ok(
+    !/#\[cfg\(\s*not\s*\(\s*target_os\s*=\s*"macos"\s*\)\s*\)\]\s*(?:#\[[^\]]*\]\s*)*fn\s+register_global_shortcuts/.test(
+      libRs
+    ),
+    'register_global_shortcuts 仍被 #[cfg(not(target_os = "macos"))] 挡着 —— macOS 上没登记'
+  );
+  // 调用点同样不能被挡。
+  assert.ok(
+    !/#\[cfg\(\s*not\s*\(\s*target_os\s*=\s*"macos"\s*\)\s*\)\]\s*\n\s*register_global_shortcuts\(/.test(
+      libRs
+    ),
+    '调用点仍被 #[cfg(not(target_os = "macos"))] 挡着 —— macOS 上没登记'
+  );
+  // 而且 macOS 上**真的调了**。
+  assert.match(
+    libRs,
+    /register_global_shortcuts\(app\.handle\(\)\);/,
+    '没有调用 register_global_shortcuts() —— 快捷键压根没登记'
+  );
+});
+
+test('登记的回调过了 latch(按住 Ctrl 连按不会连着回放)', () => {
+  assert.match(
+    libRs,
+    /nativecmd::hotkey::try_fire\(\)/,
+    '插件 handler 没有过 latch —— 按住 Ctrl 连按会连着触发「默认执行」(回放 ⇒ 乱点)'
+  );
+  // latch 只在**观察器活着**时才生效 —— 否则观察器一挂,latch 卡在"锁着",
+  // 快捷键就只work第一次。
+  assert.match(
+    libRs,
+    /is_alive\(\)\s*&&\s*!nativecmd::hotkey::try_fire\(\)/,
+    'latch 没有在观察器不可用时降级 —— 观察器一挂快捷键就再也不响了'
+  );
+});
+
+test('Control 边沿观察器是 ListenOnly(不依赖辅助功能权限)', () => {
+  assert.match(
+    hotkeyRs,
+    /CGEventTapOptions::ListenOnly/,
+    '观察器不是 ListenOnly —— 主动 tap 需要「辅助功能」权限,重装 App 后授权作废就整个失灵'
+  );
+  assert.match(
+    hotkeyRs,
+    /CGEventType::FlagsChanged/,
+    '观察器不听 FlagsChanged —— 拿不到 Control 的按下/松开边沿'
+  );
+  assert.ok(
+    !/CGEventTapOptions::Default/.test(hotkeyRs),
+    'hotkey.rs 里还有主动 tap(Default)—— 触发已经交给系统登记,这里只该只读观察'
+  );
+});
+
+test('观察器起来了才允许 latch 生效(否则只work第一次)', () => {
+  // `start_control_watch` 必须在**登记热键之前**起来 ——
+  // 否则热键先触发一次就把 latch 消费掉了,而观察器还没在跑 ⇒ latch 卡死。
+  const watch = libRs.indexOf('start_control_watch()');
+  const reg = libRs.indexOf('register_global_shortcuts(app.handle());');
+  assert.ok(watch >= 0, '没有调用 start_control_watch() —— 拿不到 Control 边沿,latch 解不开');
+  assert.ok(reg >= 0, '没有调用 register_global_shortcuts() —— 快捷键压根没登记');
+  assert.ok(
+    watch < reg,
+    '观察器在登记热键**之后**才起来 —— 热键先触发一次就把 latch 消费掉了,latch 卡在"锁着"'
+  );
+});
+
+test('判定:⌃D 只要 Control(多带 Shift 也照样触发)', () => {
+  assert.match(
+    coreRs,
+    /PrimaryKey::D\s*=>\s*Some\(Hotkey::Paste\)/,
+    '判定里 D 还带着条件 —— 键位已改成只要 Control'
+  );
+});
+
+test('界面文案写的是 ⌃D', () => {
+  assert.match(
+    guideJsx,
+    /剪贴板直入（⌃D）/,
+    '权限指引里写的不是「剪贴板直入（⌃D）」—— 文案与实现对不上'
+  );
+  assert.match(
+    appJsx,
+    /e\.ctrlKey\s*&&\s*e\.code\s*===\s*'KeyD'/,
+    "界面里没有 'e.ctrlKey && e.code === \\'KeyD\\'' 这条判定"
+  );
+  // 限定作用域:只看那条判定所在的这一行 —— 全文件搜 `shiftKey` 会误命中别的代码。
+  const line = appJsx
+    .split('\n')
+    .find((l) => l.includes("e.code === 'KeyD'"));
+  assert.ok(line, '找不到 KeyD 的判定那一行');
+  assert.ok(
+    !line.includes('shiftKey'),
+    `KeyD 的判定里还带着 Shift: ${line.trim()} —— 键位已经改成只要 Control`
+  );
+});

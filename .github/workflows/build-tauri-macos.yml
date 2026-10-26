@@ -92,6 +92,20 @@ jobs:
       - name: Recording wiring gate
         run: node --test tools/verify/verify-recording-bridge.cjs
 
+      # 硬门禁:全局快捷键的**键位 + 接线**(2026-10-26 用户口径:
+      # 「还原成 ctrl+D,容错大一点儿」+「主流怎么做,我就怎么做」)。
+      # 盯的是:
+      #   - 键位是 Control+S / **Control+D**(不是 Control+Shift+D);
+      #   - macOS 也走**向系统登记**的全局热键(那条 #[cfg(not(macos))] 不能还在
+      #     —— 在的话 macOS 上压根没登记 ⇒ 按什么都没反应);
+      #   - 插件 handler 过了 latch,且观察器不可用时**降级**(否则只work第一次);
+      #   - Control 边沿观察器是 **ListenOnly**(不依赖「辅助功能」权限 ——
+      #     本机 ad-hoc 签名重装后授权会作废,主动 tap 会整个失灵);
+      #   - 观察器**先于**登记起来(否则热键先把 latch 消费掉,latch 卡死)。
+      # (判定与 latch 状态机本身在 Rust 单测里。)
+      - name: Shortcut wiring gate
+        run: node --test tools/verify/verify-shortcut-wiring.cjs
+
       # ⚠️ 2026-10-26:原先这里的「Chromium extension build + e2e test」整步已移除 ——
       #    mac 线只支持 Safari(Apple Events 注入),Chromium 扩展路线整体删除(ADR-0030)。
       #
