@@ -3,8 +3,11 @@
 //! 激活授权的**格式与 Electron 版完全一致**（同一套激活码两边都能用）：
 //!   `cs1.<base64url(payload)>.<base64url(ed25519 签名)>`
 //!   payload = { v:1, product:"campus-network-connector", device:"<24位hex>" }
-//!   device  = hex(sha256("campus-network-connector/offline-state/v2:" + machineHash))[0..24]
-//!   machineHash = hex(sha256("darwin:<IOPlatformUUID>"))
+//!   device  = 落盘随机 UUID 的前 24 位 hex（Electron 口径）
+//!   —— 旧口径(机器指纹派生)仍然认，见 `verify_license`。
+//!
+//! 本地存储也改成与 Electron 版**同一套**（HMAC 信封 + 主副双写）：
+//! 见 `commands/activation.rs`。
 
 use std::fs;
 use std::path::PathBuf;
@@ -13,10 +16,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
+use super::activation;
+
 pub const ACTIVATION_PUBLIC_KEY_B64: &str = "j5FyVLxHq1KZLNMrWYey+pfbq/wRSghcy7URZLmiYBU=";
 pub const ACTIVATION_PRODUCT_ID: &str = "campus-network-connector";
 pub const ACTIVATION_LICENSE_PREFIX: &str = "cs1";
 pub const ACTIVATION_STATE_SALT: &str = "campus-network-connector/offline-state/v2";
+
+/// 状态写盘的最小间隔 —— 与 Electron 版 `STATE_WRITE_INTERVAL_MS` 相同(5 分钟)。
+const STATE_WRITE_INTERVAL_MS: i64 = 5 * 60 * 1000;
+/// 时钟回拨容忍 —— 与 Electron 版 `CLOCK_ROLLBACK_TOLERANCE_MS` 相同(5 分钟)。
+const CLOCK_ROLLBACK_TOLERANCE_MS: i64 = 5 * 60 * 1000;
 
 // ── 路径 ─────────────────────────────────────────────
 
@@ -29,8 +39,27 @@ fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// 旧版**明文**激活状态文件 —— 现在只用来「读一次、迁成密封、然后删掉」。
 fn activation_state_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.join("activation-state.json"))
+}
+
+/// 激活状态**主文件**(密封信封)—— 与 Electron 版 `.license-store` 同名同格式。
+fn license_store_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join(".license-store"))
+}
+
+/// 激活状态**共享镜像**(密封信封)—— 与 Electron 版**同一个文件**:
+///   `~/Library/Application Support/.cnc-license/.state`
+///
+/// 两个 App 各有自己的主文件,但镜像是同一处 ⇒ 同一台机器上
+/// 两个 App 读到**同一个设备 UUID**,**同一张激活码两边都能用**。
+fn mirror_license_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = data_dir(app)?;
+    let parent = dir
+        .parent()
+        .ok_or_else(|| "取不到数据目录的上一级".to_string())?;
+    Ok(parent.join(".cnc-license").join(".state"))
 }
 
 fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
@@ -150,27 +179,27 @@ fn machine_hash(app: &AppHandle) -> String {
     sha256_hex(machine_fingerprint(app).as_bytes())
 }
 
-/// 设备 UUID：与 Electron 版同算法。
-fn device_uuid(app: &AppHandle) -> String {
+/// 旧口径的设备 id(机器指纹派生)—— **只用于兼容校验**:
+/// 按旧口径签发的激活码,在 Tauri 上仍然认(见 `verify_license`)。
+fn derived_device_uuid(app: &AppHandle) -> String {
     let mh = machine_hash(app);
     let signing = sha256_hex(format!("{}:{}", ACTIVATION_STATE_SALT, mh).as_bytes());
-    normalize_uuid_for_license(&signing)
+    activation::normalize_uuid_for_license(&signing)
 }
 
 fn normalize_uuid_for_license(raw: &str) -> String {
-    let hex_only: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect();
-    if hex_only.len() >= 24 {
-        return hex_only[..24].to_lowercase();
-    }
-    sha256_hex(raw.as_bytes())[..24].to_lowercase()
+    activation::normalize_uuid_for_license(raw)
 }
 
 // ── 激活状态 ─────────────────────────────────────────
 
+/// 激活状态。
+///
+/// **字段名、字段顺序、类型都与 Electron 版的 `normalizeActivationState` 一致** ——
+/// 密封成信封后两边要能互相解开,序列化结果就必须逐字节相同。
+/// (Rust 的 `serde` 按**声明顺序**输出字段,所以顺序要对齐着写。)
 #[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ActivationState {
     pub install_id: String,
     pub device_uuid: String,
@@ -178,41 +207,75 @@ pub struct ActivationState {
     pub trial_used: bool,
     pub trial_expires_at: i64,
     pub license: String,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+}
+
+/// 读一个密封信封文件 —— 解不开(被改过/版本不对)就当没有。
+fn read_sealed_state_file(fp: &PathBuf) -> Option<ActivationState> {
+    let raw = fs::read_to_string(fp).ok()?;
+    let payload = activation::unseal(&raw)?;
+    serde_json::from_str::<ActivationState>(&payload).ok()
 }
 
 fn read_activation_state(app: &AppHandle) -> ActivationState {
-    let mut st = ActivationState::default();
+    // ① 自己的主文件(密封)
+    if let Ok(fp) = license_store_file(app) {
+        if let Some(st) = read_sealed_state_file(&fp) {
+            return st;
+        }
+    }
+    // ② 共享镜像(密封)—— 与 Electron 版**同一个文件**
+    if let Ok(fp) = mirror_license_file(app) {
+        if let Some(st) = read_sealed_state_file(&fp) {
+            return st;
+        }
+    }
+    // ③ 旧版**明文**文件:读到就**立刻迁成密封**,并把明文删掉
+    //    —— 以后不再落明文。
     if let Ok(fp) = activation_state_file(app) {
         if let Ok(raw) = fs::read_to_string(&fp) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                st.install_id = v.get("installId").and_then(|x| x.as_str()).unwrap_or("").into();
-                st.device_uuid = v.get("deviceUuid").and_then(|x| x.as_str()).unwrap_or("").into();
-                st.machine_hash = v.get("machineHash").and_then(|x| x.as_str()).unwrap_or("").into();
-                st.trial_used = v.get("trialUsed").and_then(|x| x.as_bool()).unwrap_or(false);
-                st.trial_expires_at = v.get("trialExpiresAt").and_then(|x| x.as_i64()).unwrap_or(0);
-                st.license = v.get("license").and_then(|x| x.as_str()).unwrap_or("").into();
+            if let Ok(st) = serde_json::from_str::<ActivationState>(&raw) {
+                let _ = write_activation_state(app, &st);
+                return st;
             }
         }
     }
-    st
+    ActivationState::default()
 }
 
 fn write_activation_state(app: &AppHandle, st: &ActivationState) -> Result<(), String> {
-    let fp = activation_state_file(app)?;
-    let json = serde_json::json!({
-        "installId": st.install_id,
-        "deviceUuid": st.device_uuid,
-        "machineHash": st.machine_hash,
-        "trialUsed": st.trial_used,
-        "trialExpiresAt": st.trial_expires_at,
-        "license": st.license,
-    });
-    fs::write(&fp, serde_json::to_string_pretty(&json).unwrap_or_default())
-        .map_err(|e| format!("写激活状态失败: {}", e))
+    let mut st = st.clone();
+    // 密钥是从 machineHash 派生的,机器指纹不能空;
+    // 设备 UUID 是激活码的绑定对象,也不能空。
+    if st.machine_hash.is_empty() {
+        st.machine_hash = machine_hash(app);
+    }
+    if st.device_uuid.is_empty() {
+        st.device_uuid = activation::uuid_v4();
+    }
+    let payload = serde_json::to_string(&st).map_err(|e| format!("序列化激活状态失败: {}", e))?;
+    let sealed = activation::seal(&payload, &st.machine_hash);
+
+    let primary = license_store_file(app)?;
+    fs::write(&primary, sealed.as_bytes()).map_err(|e| format!("写激活状态失败: {}", e))?;
+
+    // 共享镜像:与 Electron 版同一处 ⇒ 两个 App 看到同一份状态
+    let mirror = mirror_license_file(app)?;
+    if let Some(dir) = mirror.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("建镜像目录失败: {}", e))?;
+    }
+    fs::write(&mirror, sealed.as_bytes()).map_err(|e| format!("写镜像失败: {}", e))?;
+
+    // 旧明文不再保留
+    let _ = fs::remove_file(activation_state_file(app)?);
+    Ok(())
 }
 
 /// 校验激活码：格式 / 签名 / 产品 / 设备。
-pub fn verify_license(license: &str, device_uuid: &str) -> Result<(), String> {
+///
+/// `device_ids` 是**可以接受的设备 id 列表**(两个口径都认,见 `accepted_device_ids`)。
+pub fn verify_license(license: &str, device_ids: &[&str]) -> Result<(), String> {
     let parts: Vec<&str> = license.trim().split('.').collect();
     if parts.len() != 3 {
         return Err("激活码格式不正确".into());
@@ -246,34 +309,93 @@ pub fn verify_license(license: &str, device_uuid: &str) -> Result<(), String> {
     if payload.get("product").and_then(|x| x.as_str()).unwrap_or("") != ACTIVATION_PRODUCT_ID {
         return Err("激活码 product 不匹配".into());
     }
-    if payload.get("device").and_then(|x| x.as_str()).unwrap_or("") != normalize_uuid_for_license(device_uuid) {
+    // 设备 id:**两个口径都认** ——
+    //   · Electron 口径(落盘随机 UUID 的前 24 位 hex);
+    //   · 旧口径(机器指纹派生)—— 按旧口径签发的既有码在 Tauri 上仍然有效,
+    //     不用因为这次对齐而作废。
+    let device = payload.get("device").and_then(|x| x.as_str()).unwrap_or("");
+    if !device_ids.iter().any(|d| *d == device) {
         return Err("激活码设备不匹配".into());
     }
     Ok(())
 }
 
+/// 本机可以接受的设备 id 列表(两个口径)。
+fn accepted_device_ids(app: &AppHandle, st: &ActivationState) -> Vec<String> {
+    let mut ids = Vec::new();
+    // 设备 UUID 为空时**不能**拿「空串的 sha256 前 24 位」当设备 id ——
+    // 那是个固定值,等于给了一个谁都能算出来的通行证。
+    if !st.device_uuid.trim().is_empty() {
+        ids.push(normalize_uuid_for_license(&st.device_uuid));
+    }
+    ids.push(derived_device_uuid(app));
+    ids
+}
+
 #[tauri::command]
 pub fn get_activation_snapshot(app: AppHandle) -> Result<serde_json::Value, String> {
-    let st = read_activation_state(&app);
+    let mut st = read_activation_state(&app);
     let now = now_ms();
-    let device_uuid = device_uuid(&app);
-    let mut status = "unactivated";
-    let mut license_valid = false;
+    let mh = machine_hash(&app);
+    let mut dirty = false;
 
-    if st.trial_expires_at > now {
-        status = "trial";
-    } else if !st.license.trim().is_empty() {
-        match verify_license(&st.license, &device_uuid) {
-            Ok(()) => {
-                status = "licensed";
-                license_valid = true;
-            }
-            Err(_) => status = "unactivated",
-        }
+    // —— 与 Electron 版 `getActivationSnapshot` 同口径 ——
+    if st.device_uuid.is_empty() {
+        st.device_uuid = activation::uuid_v4();
+        dirty = true;
+    }
+    if st.install_id.is_empty() {
+        st.install_id = get_install_id(&app)?;
+        dirty = true;
+    }
+    if st.machine_hash.is_empty() {
+        st.machine_hash = mh.clone();
+        dirty = true;
+    }
+    if st.first_seen_at == 0 {
+        st.first_seen_at = now;
+        dirty = true;
+    }
+    // 时钟回拨:比上次见到的时间还早 5 分钟以上 ⇒ 判定系统时间被改过
+    let clock_rollback_detected =
+        st.last_seen_at > 0 && now + CLOCK_ROLLBACK_TOLERANCE_MS < st.last_seen_at;
+    if clock_rollback_detected && !st.trial_used {
+        st.trial_used = true;
+        st.trial_expires_at = 0;
+        dirty = true;
+    }
+    // 机器指纹变了(换机/重装)⇒ 试用作废
+    if st.machine_hash != mh {
+        st.trial_used = true;
+        st.trial_expires_at = 0;
+        dirty = true;
+    }
+    // 每 5 分钟写一次盘,别每秒刷
+    if st.last_seen_at == 0 || now - st.last_seen_at >= STATE_WRITE_INTERVAL_MS {
+        st.last_seen_at = now;
+        dirty = true;
+    }
+    if dirty {
+        write_activation_state(&app, &st)?;
     }
 
+    let device_ids = accepted_device_ids(&app, &st);
+    let license_valid = if st.license.trim().is_empty() {
+        false
+    } else {
+        let refs: Vec<&str> = device_ids.iter().map(|s| s.as_str()).collect();
+        verify_license(&st.license, &refs).is_ok()
+    };
+    let status = if st.trial_expires_at > now {
+        "trial"
+    } else if license_valid {
+        "licensed"
+    } else {
+        "unactivated"
+    };
+
     Ok(serde_json::json!({
-        "deviceUuid": device_uuid,
+        "deviceUuid": st.device_uuid,
         "installId": st.install_id,
         "machineHash": st.machine_hash,
         "trialUsed": st.trial_used,
@@ -282,6 +404,9 @@ pub fn get_activation_snapshot(app: AppHandle) -> Result<serde_json::Value, Stri
         "licenseValid": license_valid,
         "status": status,
         "trialRemainingMs": (st.trial_expires_at - now).max(0),
+        "firstSeenAt": st.first_seen_at,
+        "lastSeenAt": st.last_seen_at,
+        "clockRollbackDetected": clock_rollback_detected,
     }))
 }
 
@@ -297,7 +422,9 @@ pub fn start_trial(app: AppHandle, expires_at: i64) -> Result<serde_json::Value,
     st.trial_used = true;
     st.trial_expires_at = expires_at;
     st.install_id = get_install_id(&app)?;
-    st.device_uuid = device_uuid(&app);
+    if st.device_uuid.is_empty() {
+        st.device_uuid = activation::uuid_v4();
+    }
     st.machine_hash = machine_hash(&app);
     write_activation_state(&app, &st)?;
     // 返回激活快照(Electron 版 updateActivationState 返回的也是快照)
@@ -306,17 +433,20 @@ pub fn start_trial(app: AppHandle, expires_at: i64) -> Result<serde_json::Value,
 
 #[tauri::command]
 pub fn save_license(app: AppHandle, license: String) -> Result<serde_json::Value, String> {
-    let du = device_uuid(&app);
     // **失败要带原因** —— 界面判的是 `r.ok`,失败时显示 `r.error`
     // (Electron 版返回 { ok:false, error })。之前这里直接 Err,
     //  界面只能显示笼统的"激活失败",用户不知道是码错了还是设备不匹配。
-    if let Err(e) = verify_license(&license, &du) {
+    let mut st = read_activation_state(&app);
+    if st.device_uuid.is_empty() {
+        st.device_uuid = activation::uuid_v4();
+    }
+    let device_ids = accepted_device_ids(&app, &st);
+    let refs: Vec<&str> = device_ids.iter().map(|s| s.as_str()).collect();
+    if let Err(e) = verify_license(&license, &refs) {
         return Ok(serde_json::json!({ "ok": false, "error": e }));
     }
-    let mut st = read_activation_state(&app);
     st.license = license;
     st.install_id = get_install_id(&app)?;
-    st.device_uuid = du;
     st.machine_hash = machine_hash(&app);
     write_activation_state(&app, &st)?;
     Ok(serde_json::json!({ "ok": true }))
@@ -361,7 +491,9 @@ pub fn migrate_legacy_activation(
     }
     if changed {
         st.install_id = get_install_id(&app)?;
-        st.device_uuid = device_uuid(&app);
+        if st.device_uuid.is_empty() {
+            st.device_uuid = activation::uuid_v4();
+        }
         st.machine_hash = machine_hash(&app);
         write_activation_state(&app, &st)?;
     }

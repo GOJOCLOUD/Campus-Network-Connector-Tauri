@@ -1,5 +1,6 @@
 //! Tauri 命令集合。
 
+pub mod activation;
 pub mod app;
 pub mod native;
 pub mod play;

@@ -114,6 +114,11 @@ Electron 的卡片没有 `overflow-hidden`，`min-height: auto` 天然就压不�
 | 设置 | **只做一次**（写 `.electron-settings-migrated` 标记），补顶层缺的字段（输入源选择 / 自动切输入法 / keepalive） |
 | **激活状态** | **不搬** —— 那边是设备绑定的（Electron 落盘随机 UUID + HMAC，Tauri 机器指纹派生），搬过来只会把两边都弄坏。跨版本通用激活码见"四·1" |
 
+> **2026-10-26 更新(ADR-0033)**:Tauri 侧已经改成与 Electron **同一套**口径(设备 id 用落盘随机 UUID、
+> 本地状态用 HMAC 信封 + 主副双写),两边通过**共享镜像** `~/Library/Application Support/.cnc-license/.state`
+> 拿到同一个设备 UUID ⇒ **同一张激活码两边都能用**。上面的"不搬"仍然成立:
+> 迁移**不**把 Electron 的状态搬过来,两边是靠**共享镜像**看到同一份状态的。 |
+
 自检里能直接看到文件清单（`diag.json` 的 `recordingFiles`），迁移没生效一眼就能看出来。
 
 ---
@@ -295,9 +300,9 @@ Electron 线仍问(那条路要一份用户从没被授予过的授权)。
 
 | # | 事项 | 状态 |
 | --- | --- | --- |
-| 1 | **激活码跨版本不通用**：Electron 的 `deviceUuid` 是**落盘随机 UUID**，Tauri 是**机器指纹派生**。两边的值不可能相同 → 同一张码在另一个版本上会报"设备不匹配"。代码注释与安装指南都写着"两边都能用"，**这句话目前是假的**。 | 需要拍板：改 Electron 对齐派生口径（会作废既有 Electron 用户的码，除非做"两种都认"的兼容），还是维持现状并改文档口径 |
-| 2 | 激活状态**防篡改**：Electron 是 HMAC 封装 + 主副双写 + 时钟回拨检测；Tauri 是可手改的明文 JSON | 建议做，但要考虑既有用户状态文件的迁移 |
-| 3 | 激活快照少 `firstSeenAt` / `lastSeenAt` / `clockRollbackDetected` | 与 #2 一并做 |
+| 1 | **激活码跨版本不通用**：Electron 的 `deviceUuid` 是**落盘随机 UUID**，Tauri 是**机器指纹派生**。 | ✅ **已做(ADR-0033,2026-10-26)**：用户拍板「tauri 向 electron 看齐」—— Tauri 改成落盘随机 UUID，校验时**两种口径都认**（既有码不必作废）；两个 App 通过**共享镜像** `~/.cnc-license/.state` 拿到同一个设备 UUID ⇒ 同一张码两边都能用 |
+| 2 | 激活状态**防篡改**：Electron 是 HMAC 封装 + 主副双写 + 时钟回拨检测；Tauri 是可手改的明文 JSON | ✅ **已做(ADR-0033)**：同一套 HMAC 信封 + 主副双写；旧明文文件读一次即迁成密封并删除 |
+| 3 | 激活快照少 `firstSeenAt` / `lastSeenAt` / `clockRollbackDetected` | ✅ **已做(ADR-0033)**：三个字段补齐；换机/时钟回拨作废试用，与 Electron 同口径 |
 | 4 | `tauri/src/features/**`（与 Electron 逐字相同的 JS 引擎）**是死代码** | 留着会误导人（新人会以为功能开关由它驱动）。删还是留，需要拍板 |
 | 5 | `tauri.windows.conf.json` **没有任何构建命令用上**（npm 脚本与 CI 都没带 `--config`） | Windows 打包实际走的是 `tauri.conf.json`。要改配置还是删文件，需要拍板 |
 | 6 | Electron 的 Windows 线界面**没露出拼音自动键入**（原生 `win-input` 已有 `KEYEVENTF_UNICODE` 能力） | 按 ADR-0012 应该露出，属功能变更，需要拍板 |
