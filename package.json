@@ -14,7 +14,6 @@
     "build:reference-db": "CR_INCLUDE_GBK=1 node tools/build-reference-db.mjs --size 48 --out tools/reference-fonts/glyph-db-48-gbk.crdb",
     "build:core": "node tools/build.mjs",
     "test:core": "node --test packages/core/test/*.test.ts",
-    "test:e2e": "node --test tests/e2e/*.test.ts",
     "tauri:dev": "cd tauri-app && npx @tauri-apps/cli@2 dev",
     "tauri:build": "cd tauri-app && npx @tauri-apps/cli@2 build",
     "tauri:build:mac": "cd tauri-app && npx @tauri-apps/cli@2 build --bundles app",

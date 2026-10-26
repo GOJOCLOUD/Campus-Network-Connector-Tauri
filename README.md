@@ -82,7 +82,7 @@ npm run tauri:build:win      # → tauri-app/src-tauri/target/release/bundle/nsi
 | `tauri-app/src-tauri/src/safari/` | Safari 复制修复(Apple Events 注入 + 字形映射) | ✅ |
 | `tauri-app/src-tauri/src/glyph/` | 字形还原算法(参考库、栅格化、判定) | ✅ |
 | `vendor/` | 运行时依赖(参考字形库、字体解析器、注入脚本) | ✅ |
-| `packages/` `apps/` `tests/` | 算法核心、扩展、端到端测试 | ❌ |
+| `packages/` `apps/` `tests/` | 算法核心、页面守卫、测试页夹具 | ❌ |
 
 > Windows 线(`win` 分支)的原生实现是 `commands/native/windows.rs`(SendInput / Unicode 键入);
 > `commands/native/recording_stub.rs` 只是占位,按 ADR-0012 不做录制。
@@ -92,8 +92,8 @@ npm run tauri:build:win      # → tauri-app/src-tauri/target/release/bundle/nsi
 | 路径 | 内容 | 进安装包 |
 | --- | --- | --- |
 | `packages/` | **算法核心** `core/` + **浏览器适配** `browser-adapters/`(TypeScript) | ❌(只有 `vendor/` 里的产物进包) |
-| `apps/` | Chromium / Safari 扩展(辅助形态) | ❌ |
-| `tests/` | 跨浏览器端到端测试与测试页夹具 | ❌ |
+| `apps/` | Safari Web Extension 源码(辅助形态;正式路线是 Apple Events 注入,见 ADR-0001) | ❌ |
+| `tests/` | 测试页夹具与本地测试页服务 | ❌ |
 | `tools/` | 构建脚本 + `lab/` 实验 + `verify/` 校验 | ❌ |
 | `docs/` | **文档系统** | ❌ |
 
@@ -103,7 +103,7 @@ npm run tauri:build:win      # → tauri-app/src-tauri/target/release/bundle/nsi
 | --- | --- |
 | `dist/` | 前端产物(vite)—— **Tauri 会把它编译进二进制** |
 | `vendor/` | `npm run build:vendor` 生成;参考库缺失会自动重建(约 5 秒) |
-| `dist-core/` | 算法侧产物(Chromium 扩展等) |
+| `dist-core/` | 算法侧产物(Safari 扩展目录等) |
 | `tauri-app/src-tauri/target/` | Rust 编译缓存与打包产物 |
 
 ## 功能模块怎么加
@@ -130,7 +130,7 @@ src/features/<功能名>/index.js
 | keepalive | 每 3 分钟 HTTPS ping,保活授权 | ✅ | ❌ 按 ADR-0012 不做 |
 | 激活授权 | 机器指纹 + 授权码 + 试用 | ✅ | ✅ |
 | Safari 复制修复 | 字体混淆还原 + 复制劫持拦截 | ✅ | ❌ 走 Apple Events,只有 macOS |
-| 浏览器字体纠正 | Chrome / Edge 扩展(与桌面应用独立) | ✅(扩展) | ✅(扩展) |
+| 浏览器字体纠正 | **mac 只有 Safari**(Apple Events 注入) | ✅ | ✅(Chrome/Edge 扩展) |
 
 ## 文档
 
@@ -150,7 +150,6 @@ src/features/<功能名>/index.js
 ```bash
 npm test                                   # Safari 修复相关自测(必须串行,会真实操作 Safari 标签页)
 npm run test:core                          # 算法核心单元测试(浏览器无关)
-npm run test:e2e                           # Chromium 端到端(会开真实浏览器窗口)
 node tools/verify/verify-ui-platforms.cjs  # 界面裁剪:macOS 4 步 / Windows 3 步(真实浏览器跑)
 
 # 原生能力自检(Rust):录制状态机 / 回放分配 / 缺权限时的报错路径
@@ -167,8 +166,10 @@ node src/features/safari-repair/test/real-site-font.cjs # 真实站点字体:全
 
 - **Electron 版**(同一个产品的另一个正式版本,技术栈不同):
   [`Campus-Network-Connector-Electron`](https://github.com/GOJOCLOUD/Campus-Network-Connector-Electron)
-- 算法与研究(参考库、栅格化、Chromium 扩展、实验记录)**已并入本仓**:
-  `packages/core`(算法核心)、`packages/browser-adapters`(页面守卫)、`apps/`(扩展)、`tests/`(端到端)、`tools/`(脚本)、`docs/`(文档)。
+- 算法与研究(参考库、栅格化、页面守卫、实验记录)**已并入本仓**:
+  `packages/core`(算法核心)、`packages/browser-adapters`(页面守卫)、`apps/`(Safari 扩展源码)、`tests/`(测试页夹具)、`tools/`(脚本)、`docs/`(文档)。
+  > mac 线的浏览器字体纠正**只支持 Safari**(Apple Events 注入)——
+  > Chromium 扩展路线已于 2026-10-26 整体移除,见 [ADR-0030](docs/06-决策/ADR-0030-mac线只支持Safari-移除Chromium扩展路线.md)。
 
 ## 交接
 

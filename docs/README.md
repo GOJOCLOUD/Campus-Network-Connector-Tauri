@@ -4,7 +4,7 @@
 > **文档不进入安装包**(打包白名单里显式排除了 `docs/`、`tools/`、`packages/`、`apps/`、`tests/`、`**/*.md`)。
 >
 > 2026-10-21 起,原先独立的「浏览器修复」算法仓已并入本仓:
-> 算法核心在 `packages/`,浏览器扩展在 `apps/`,端到端测试在 `tests/`,脚本在 `tools/`。
+> 算法核心在 `packages/`,页面守卫在 `packages/browser-adapters/`,测试页夹具在 `tests/`,脚本在 `tools/`。
 
 ## 怎么用
 
@@ -47,7 +47,7 @@
 | 05-运维/打包与发布.md | 有效 | 构建链路、产物校验、发布检查单 |
 | 05-运维/故障排查.md | 有效 | 常见故障的现象/原因/处置 |
 | 05-运维/已知限制与失败场景.md | 有效 | 能力边界、降级策略、副作用 |
-| 05-运维/安装指南-*.md | 有效 | Chromium 扩展 / Safari 工具的安装(Windows、macOS) |
+| 05-运维/安装指南-*.md | 有效 | **macOS 只支持 Safari**(Apple Events 注入);Windows 线另有 Chrome/Edge 扩展安装指南 |
 | 06-决策/ADR-0001-用Apple-Events注入而非Safari扩展.md | 已定 | 免费团队签不出 Safari 扩展 → 走原生 App 注入 |
 | 06-决策/ADR-0002-映射按字体建而非按选区.md | 已定 | 只映射选区里的字 → 扩大选区后新字全是乱码 |
 | 06-决策/ADR-0003-原生模块必须asarUnpack.md | 已定 | .node 被塞进 asar → 模拟输入整组功能静默失效 |

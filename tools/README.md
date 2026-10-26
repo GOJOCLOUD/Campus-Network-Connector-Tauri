@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `build-vendor.mjs` | 从 `packages/` 构建注入网页的守卫等产物 | `vendor/`(**进安装包**) |
 | `build-reference-db.mjs` | 用参考字体重建字形库 | `tools/reference-fonts/glyph-db-48-gbk.crdb` |
-| `build.mjs` | 构建 Chromium / Safari 扩展 | `dist-core/` |
+| `build.mjs` | 构建 Safari 扩展目录(Chromium 扩展已随 ADR-0030 移除) | `dist-core/safari/` |
 | `build-page-guard.mjs` / `build-safari.mjs` / `build-safari-tool.mjs` | 单项构建 | 见脚本头注释 |
 | `package-safari-tool.mjs` | 打包 Safari 热键工具 | `release-core/safari-tool/` |
 | `make-fixtures.mjs` / `make-obfuscated-font.mjs` | 生成测试页夹具与混淆字体 | `tests/fixtures/` |
