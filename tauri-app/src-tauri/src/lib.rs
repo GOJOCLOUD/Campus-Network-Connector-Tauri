@@ -829,8 +829,12 @@ fn register_global_shortcuts(app: &tauri::AppHandle) {
     }
     let slot = REGISTERED_SHORTCUTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     if let Ok(mut v) = slot.lock() {
-        *v = ok_list;
+        *v = ok_list.clone();
     }
+    // 登记结果**打到日志上**(与 Electron 侧那一行同口径):
+    // 「被别的进程抢走了」是全局热键最常见的故障,而 `register` 失败只返回
+    // `Err`、**不抛异常** —— 不打出来就只剩「按了没反应」,无从判断原因。
+    eprintln!("[shortcut] 已登记: {:?}(失败见上面那行)", ok_list);
 }
 
 /// 快捷键的组合键字符串。
