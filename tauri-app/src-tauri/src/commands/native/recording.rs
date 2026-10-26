@@ -161,6 +161,17 @@ fn focus_age_ms() -> f64 {
         .unwrap_or(f64::INFINITY)
 }
 
+/// 距上次成为前台过了多久(毫秒);**-1 = 从来没在前台过**。
+///
+/// 给诊断用:真机上看到 -1 就说明「窗口 focus 事件」压根没推到原生层
+/// (接线断了),不是判定逻辑的问题。
+pub fn last_focus_age_ms() -> f64 {
+    match *recorder().focus_at.lock().unwrap() {
+        Some(t) => t.elapsed().as_secs_f64() * 1000.0,
+        None => -1.0,
+    }
+}
+
 /// 因「落在这个窗口上」被丢掉的点击次数(诊断用)。
 ///
 /// 让「为什么少」**看得见**:界面上会显示这个数,用户能自己核对
@@ -450,6 +461,57 @@ fn force_window_active(active: bool) {
     rec.window_active.store(active, Ordering::SeqCst);
 }
 
+/// 前台状态的一份**快照**。
+///
+/// 自检会摆弄前台状态(要问「假如我们不是前台会怎样」),跑完**必须还原** ——
+/// 否则自检一跑,这个 App 就以为自己**不是前台**、而且**从来没在前台过**:
+/// 后面录制时,点自己界面上的「结束」按钮**不会**被排除 ⇒ 被记成一次外部点击。
+#[derive(Clone, Copy)]
+struct FrontmostSnapshot {
+    active: bool,
+    focus_at: Option<Instant>,
+}
+
+impl FrontmostSnapshot {
+    /// 取当前状态。
+    fn take() -> Self {
+        let rec = recorder();
+        Self {
+            active: rec.window_active.load(Ordering::SeqCst),
+            focus_at: *rec.focus_at.lock().unwrap(),
+        }
+    }
+
+    /// 还原成取快照时的样子。
+    fn restore(self) {
+        let rec = recorder();
+        *rec.focus_at.lock().unwrap() = self.focus_at;
+        rec.window_active.store(self.active, Ordering::SeqCst);
+    }
+}
+
+/// 自检期间的**前台状态守卫** —— 离开作用域时**自动还原**。
+///
+/// 用 RAII(而不是在函数末尾手动还原)是因为:自检函数里一旦多一条提前 `return`,
+/// 手写的那句还原就会被跳过 ⇒ 前台状态被留在假的上面。守卫不存在这种可能。
+struct FrontmostGuard {
+    snapshot: FrontmostSnapshot,
+}
+
+impl FrontmostGuard {
+    fn take() -> Self {
+        Self {
+            snapshot: FrontmostSnapshot::take(),
+        }
+    }
+}
+
+impl Drop for FrontmostGuard {
+    fn drop(&mut self) {
+        self.snapshot.restore();
+    }
+}
+
 /// 自检:「点自己界面上的按钮,会不会被记成一次点击」。
 ///
 /// 做的是一组**对照**,同一个位置、同一个合成点击,只换**排除矩形**和**前台状态**:
@@ -467,6 +529,18 @@ fn force_window_active(active: bool) {
 /// - `conclusive` = 这次自检**有没有结论**(control > 0 才有)
 pub fn diagnose_exclusion(rect: Option<[f64; 4]>, point: (f64, f64)) -> serde_json::Value {
     let rec = recorder();
+
+    // 先记下**真实**的前台状态 —— 自检接下来要摆弄它,
+    // 不先存下来的话,输出里看到的就是自检摆出来的假值。
+    //
+    // `focusAgeMs` = -1 表示「从来没在前台过」⇒ **窗口 focus 事件没推到原生层**
+    // (接线断了),跟排除判定本身无关。
+    // 守卫:离开本函数时**自动还原**前台状态。
+    // 不还原的话:自检一跑,这个 App 就以为自己**不是前台**、而且**从来没在前台过**
+    // ⇒ 后面录制时点「结束」按钮**不会**被排除 ⇒ 被记成一次外部点击。
+    let _guard = FrontmostGuard::take();
+    let real_window_active = recorder().window_active.load(Ordering::SeqCst);
+    let real_focus_age_ms = last_focus_age_ms();
 
     // ① 对照组:不排除 —— 合成点击应该被记下来
     set_exclude_rect(None);
@@ -501,8 +575,7 @@ pub fn diagnose_exclusion(rect: Option<[f64; 4]>, point: (f64, f64)) -> serde_js
     stop_recording();
     rec.clicks.lock().unwrap().clear();
 
-    // 自检是「一次性诊断」,别把前台状态留在假的上面 —— 还原成真实值。
-    force_window_active(false);
+    // (前台状态由上面的守卫在**离开函数时**自动还原)
 
     serde_json::json!({
         "control": control,
@@ -510,6 +583,10 @@ pub fn diagnose_exclusion(rect: Option<[f64; 4]>, point: (f64, f64)) -> serde_js
         "background": background,
         "posted": posted1 && posted2 && posted3,
         "conclusive": control > 0,
+        // 真机上的接线状态(在自检摆弄之前取的)
+        "windowActive": real_window_active,
+        "focusAgeMs": real_focus_age_ms,
+        "wiringOk": real_focus_age_ms >= 0.0,
         "rect": rect,
         "point": [point.0, point.1],
     })
@@ -577,6 +654,25 @@ mod tests {
         // 不在矩形内 ⇒ 一律不排除(不管前台不前台)
         assert!(!should_exclude(false, true, 0.0));
         assert!(!should_exclude(false, false, 0.0));
+    }
+
+    #[test]
+    fn 自检不许把前台状态留在假的上() {
+        // 先摆成一个明确的状态
+        force_window_active(true);
+        {
+            // 守卫:自检期间摆弄状态,离开作用域时**自动还原**
+            let _guard = FrontmostGuard::take();
+            force_window_active(false);
+            assert!(!recorder().window_active.load(Ordering::SeqCst));
+            assert!(recorder().focus_at.lock().unwrap().is_none());
+        }
+        // 出了作用域 ⇒ 已还原成真实值
+        assert!(recorder().window_active.load(Ordering::SeqCst));
+        assert!(recorder().focus_at.lock().unwrap().is_some());
+
+        // 还原之后,「点自己界面上的按钮」照样会被排除
+        assert!(should_exclude(true, recorder().window_active.load(Ordering::SeqCst), last_focus_age_ms()));
     }
 
     #[test]

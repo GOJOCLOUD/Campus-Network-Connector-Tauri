@@ -88,6 +88,25 @@ test('排除判定是纯函数,宽限期是个常量(便于两边对拍)', () =>
   );
 });
 
+test('自检期间的前台状态由守卫管着(跑完必须还原)', () => {
+  // 只看 `diagnose_exclusion` 的**函数体** ——
+  // 整个文件里搜会误命中测试模块里的同名写法。
+  const start = recordingRs.indexOf('pub fn diagnose_exclusion');
+  assert.ok(start >= 0, '找不到 diagnose_exclusion');
+  const end = recordingRs.indexOf('\n#[cfg(test)]', start);
+  const body = recordingRs.slice(start, end < 0 ? undefined : end);
+  assert.match(
+    body,
+    /FrontmostGuard::take\(\)/,
+    '自检没有用守卫包住前台状态 —— 自检跑完可能把状态留在假的上面'
+  );
+  assert.match(
+    recordingRs,
+    /impl Drop for FrontmostGuard[\s\S]{0,200}?restore\(\)/,
+    '守卫没有在离开作用域时还原前台状态'
+  );
+});
+
 test('界面真的去查 tapFailed、真的去读被排除的点击数', () => {
   assert.match(
     appJsx,
