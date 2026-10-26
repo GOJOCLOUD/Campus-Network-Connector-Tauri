@@ -67,6 +67,11 @@ struct Recorder {
     focus_at: Mutex<Option<Instant>>,
     /// 因为「落在这个窗口上」被丢掉的点击次数(诊断用:让「为什么少」看得见)。
     excluded_clicks: AtomicUsize,
+    /// 鼠标左键**此刻是不是按着**。
+    ///
+    /// 用来分辨「这次变前台是被鼠标点击引起的」还是「cmd-tab / 点 Dock 引起的」:
+    /// 只有前者才可能是一次「点本窗口把 App 拉起来」的点击。
+    mouse_down: AtomicBool,
     start: Mutex<Option<Instant>>,
     /// 最近一次「点自己界面上的按钮会不会被记成一次点击」自检的结果
     diag_result: Mutex<Option<serde_json::Value>>,
@@ -74,10 +79,9 @@ struct Recorder {
     run_loop: Mutex<Option<CFRunLoop>>,
 }
 
-fn recorder() -> &'static Arc<Recorder> {
-    static REC: OnceLock<Arc<Recorder>> = OnceLock::new();
-    REC.get_or_init(|| {
-        Arc::new(Recorder {
+impl Recorder {
+    fn new() -> Self {
+        Self {
             clicks: Mutex::new(Vec::new()),
             recording: AtomicBool::new(false),
             tap_failed: AtomicBool::new(false),
@@ -85,11 +89,17 @@ fn recorder() -> &'static Arc<Recorder> {
             window_active: AtomicBool::new(true),
             focus_at: Mutex::new(None),
             excluded_clicks: AtomicUsize::new(0),
+            mouse_down: AtomicBool::new(false),
             start: Mutex::new(None),
             diag_result: Mutex::new(None),
             run_loop: Mutex::new(None),
-        })
-    })
+        }
+    }
+}
+
+fn recorder() -> &'static Arc<Recorder> {
+    static REC: OnceLock<Arc<Recorder>> = OnceLock::new();
+    REC.get_or_init(|| Arc::new(Recorder::new()))
 }
 
 /// 点是否落在排除矩形内。
@@ -139,11 +149,90 @@ pub fn should_exclude(in_rect: bool, active: bool, focus_age_ms: f64) -> bool {
 ///
 /// 由 App 层在窗口 focus / blur 时调用(见 `lib.rs` 的窗口事件)。
 pub fn set_window_active(active: bool) {
-    let rec = recorder();
-    if active {
-        *rec.focus_at.lock().unwrap() = Some(Instant::now());
+    recorder().set_window_active(active);
+}
+
+/// 「点本窗口把 App 拉到前台」的那一下点击,要不要撤掉(**纯函数**,两仓同口径)。
+///
+/// - `mouse_down`   —— 鼠标左键此刻**按着**吗;
+/// - `recording`    —— 此刻正在录制吗;
+/// - `last_in_rect` —— 最近一次录到的点击落在我们窗口矩形内吗;
+/// - `last_age_ms`  —— 最近一次录到的点击是**多久之前**发生的(毫秒)。
+///
+/// 四个条件**缺一不可**,各自挡掉一种误撤:
+///
+/// - `mouse_down`   —— cmd-tab 也会让本 App 变前台,但那**不带鼠标**;
+///   这种情况下最近一次点击是**别的 App** 的,撤了就是白撤。
+/// - `recording`    —— 没在录制时不要动已有的记录(停止录制后记录还在,给「单条删除」用)。
+/// - `last_in_rect` —— 要撤的必须是**我们窗口上**的那一下。
+/// - `last_age_ms`  —— 而且必须**刚刚发生**:激活我们的那一下就在几毫秒之前;
+///   更早的点击是别的 App 的,不能撤。
+pub fn should_drop_activation_click(
+    mouse_down: bool,
+    recording: bool,
+    last_in_rect: bool,
+    last_age_ms: f64,
+) -> bool {
+    mouse_down && recording && last_in_rect && last_age_ms <= ACTIVATION_WINDOW_MS
+}
+
+/// 「激活我们的那一下」的时间窗(毫秒)。
+///
+/// 激活发生在鼠标按下后的几毫秒内 ⇒ 300ms 足够宽;
+/// 又足够窄,不会把更早的点击误当成「激活我们的那一下」。
+pub const ACTIVATION_WINDOW_MS: f64 = 300.0;
+
+impl Recorder {
+    /// 记下「本 App 现在是不是前台」。
+    ///
+    /// 「从后台变前台」这一刻要判断一下:刚才那一下点击是不是
+    /// 「点本窗口把 App 拉起来」—— 那一一下**不算**外部点击,得撤掉。
+    fn set_window_active(&self, active: bool) {
+        if active {
+            let was_active = self.window_active.swap(true, Ordering::SeqCst);
+            *self.focus_at.lock().unwrap() = Some(Instant::now());
+            if !was_active {
+                self.drop_activation_click();
+            }
+        } else {
+            self.window_active.store(false, Ordering::SeqCst);
+        }
     }
-    rec.window_active.store(active, Ordering::SeqCst);
+
+    /// 本 App 从后台变前台时,撤掉「点本窗口把 App 拉起来」的那一下点击。
+    ///
+    /// **为什么要有这一步**(2026-10-26 用户判定):用户点「结束」按钮时,
+    /// 本 App 还**在后台**(他刚在浏览器里点完)。点击事件**先**到事件监听、
+    /// **后**才把本 App 置为前台 ⇒ 判定那一刻「我们是不是前台」还是 `false`
+    /// ⇒ 那一下被当成外部点击记了进去 ⇒ **点结束也会被计入次数**。
+    ///
+    /// 撤掉它之后,用户在别的 App 里点的那些(哪怕坐标恰好落在我们窗口矩形内)
+    /// 仍然照记 —— 那个场景是「我们一直是后台」,没有「变前台」这回事。
+    fn drop_activation_click(&self) {
+        let rect = {
+            let guard = self.exclude.lock().unwrap();
+            *guard
+        };
+        let mut clicks = self.clicks.lock().unwrap();
+        let Some(last) = clicks.last() else { return };
+        let last_in_rect = in_exclude(&rect, last.x, last.y);
+        // 那一次点击是多久之前发生的?(timestamp 是「距录制开始的秒数」)
+        let last_age_ms = match *self.start.lock().unwrap() {
+            Some(started) => (started.elapsed().as_secs_f64() - last.timestamp) * 1000.0,
+            None => f64::INFINITY,
+        };
+        if !should_drop_activation_click(
+            self.mouse_down.load(Ordering::SeqCst),
+            self.recording.load(Ordering::SeqCst),
+            last_in_rect,
+            last_age_ms,
+        ) {
+            return;
+        }
+        clicks.pop();
+        // 撤掉的这一次也算「被排除」—— 界面上那行「已忽略 N 次」要把它算进去。
+        self.excluded_clicks.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// 本 App 现在是不是前台。
@@ -243,12 +332,19 @@ pub fn start_recording() -> Result<bool, String> {
                 // 所以"开始录制"不用先授权就能用 —— 比 Electron 版少一道坎。
                 // (要发合成点击/按键的「模拟输入」仍然需要辅助功能权限。)
                 CGEventTapOptions::ListenOnly,
-                vec![CGEventType::LeftMouseDown],
+                // 监听**按下**和**抬起** —— 按下用来记点击,抬起用来知道
+                // 「鼠标此刻是不是按着」(见 `should_drop_activation_click`:
+                // 只有被鼠标点击引起的变前台,才可能是「点本窗口把我们拉起来」)。
+                vec![CGEventType::LeftMouseDown, CGEventType::LeftMouseUp],
                 {
                     let rec = thread_rec.clone();
                     move |_proxy, etype, event| {
                         match etype {
+                            CGEventType::LeftMouseUp => {
+                                rec.mouse_down.store(false, Ordering::SeqCst);
+                            }
                             CGEventType::LeftMouseDown => {
+                                rec.mouse_down.store(true, Ordering::SeqCst);
                                 let loc = event.location();
                                 // 落在自己窗口的矩形内?
                                 let in_rect = {
@@ -651,6 +747,111 @@ mod tests {
 
         // 还原之后,「点自己界面上的按钮」照样会被排除
         assert!(should_exclude(true, recorder().window_active.load(Ordering::SeqCst), focus_age_ms()));
+    }
+
+    #[test]
+    fn 激活时撤掉那一下点本窗口把App拉起来的点击() {
+        let rec = Recorder::new();
+        // 录制开始的时刻 —— 「那一下是多久之前」要靠它算
+        *rec.start.lock().unwrap() = Some(Instant::now());
+        // 造一次「刚录到、且落在我们窗口矩形内」的点击
+        rec.clicks.lock().unwrap().push(click(150.0, 250.0));
+        *rec.exclude.lock().unwrap() = Some([100.0, 200.0, 300.0, 400.0]);
+        rec.recording.store(true, Ordering::SeqCst);
+        rec.mouse_down.store(true, Ordering::SeqCst);
+
+        rec.drop_activation_click();
+        assert_eq!(
+            rec.clicks.lock().unwrap().len(),
+            0,
+            "「点本窗口把 App 拉起来」的那一下没有被撤掉 ⇒ 点「结束」也会被计入次数"
+        );
+        assert_eq!(
+            rec.excluded_clicks.load(Ordering::SeqCst),
+            1,
+            "撤掉的那一次也要算进「已忽略」里"
+        );
+    }
+
+    #[test]
+    fn 不是鼠标引起的变前台不许撤() {
+        let rec = Recorder::new();
+        *rec.start.lock().unwrap() = Some(Instant::now());
+        rec.clicks.lock().unwrap().push(click(150.0, 250.0));
+        *rec.exclude.lock().unwrap() = Some([100.0, 200.0, 300.0, 400.0]);
+        rec.recording.store(true, Ordering::SeqCst);
+        // cmd-tab / 点 Dock 也会让本 App 变前台,但**不带鼠标**
+        rec.mouse_down.store(false, Ordering::SeqCst);
+
+        rec.drop_activation_click();
+        assert_eq!(
+            rec.clicks.lock().unwrap().len(),
+            1,
+            "鼠标没按着却撤掉了 —— 最近一次点击可能是别的 App 的"
+        );
+    }
+
+    #[test]
+    fn 没在录制时不许动已有记录() {
+        let rec = Recorder::new();
+        *rec.start.lock().unwrap() = Some(Instant::now());
+        rec.clicks.lock().unwrap().push(click(150.0, 250.0));
+        *rec.exclude.lock().unwrap() = Some([100.0, 200.0, 300.0, 400.0]);
+        rec.recording.store(false, Ordering::SeqCst);
+        rec.mouse_down.store(true, Ordering::SeqCst);
+
+        rec.drop_activation_click();
+        assert_eq!(
+            rec.clicks.lock().unwrap().len(),
+            1,
+            "没在录制却撤了记录 —— 停止录制后的记录是给「单条删除」用的"
+        );
+    }
+
+    #[test]
+    fn 变前台那一刻会撤掉那一下点本窗口的点击() {
+        let rec = Recorder::new();
+        *rec.start.lock().unwrap() = Some(Instant::now());
+        rec.clicks.lock().unwrap().push(click(150.0, 250.0));
+        *rec.exclude.lock().unwrap() = Some([100.0, 200.0, 300.0, 400.0]);
+        rec.recording.store(true, Ordering::SeqCst);
+        rec.mouse_down.store(true, Ordering::SeqCst);
+        // 本 App 原本在后台
+        rec.window_active.store(false, Ordering::SeqCst);
+
+        // 变成前台 ⇒ 那一「点本窗口把我们拉起来」的点击要被撤掉
+        rec.set_window_active(true);
+        assert_eq!(
+            rec.clicks.lock().unwrap().len(),
+            0,
+            "变前台时没有撤掉那一下 ⇒ 点「结束」也会被计入次数"
+        );
+        assert!(rec.window_active.load(Ordering::SeqCst));
+
+        // 已经在前台时再调一次 ⇒ 不该再撤(没有新的点击)
+        rec.clicks.lock().unwrap().push(click(150.0, 250.0));
+        rec.set_window_active(true);
+        assert_eq!(
+            rec.clicks.lock().unwrap().len(),
+            1,
+            "已经在前台了还撤 —— 那是别的 App 的点击"
+        );
+    }
+
+    #[test]
+    fn 撤不撤的判定表() {
+        // (mouse_down, recording, last_in_rect, last_age_ms) -> 撤不撤
+        assert!(should_drop_activation_click(true, true, true, 0.0));
+        // 鼠标没按着(cmd-tab)⇒ 不撤
+        assert!(!should_drop_activation_click(false, true, true, 0.0));
+        // 没在录制 ⇒ 不撤
+        assert!(!should_drop_activation_click(true, false, true, 0.0));
+        // 最近一次点击不在我们窗口矩形内 ⇒ 那是别的 App 的点击,不能撤
+        assert!(!should_drop_activation_click(true, true, false, 0.0));
+        // 那一下太久以前了 ⇒ 不是激活我们的那一下
+        assert!(!should_drop_activation_click(true, true, true, ACTIVATION_WINDOW_MS + 1.0));
+        // 时间窗边界(含)
+        assert!(should_drop_activation_click(true, true, true, ACTIVATION_WINDOW_MS));
     }
 
     #[test]
