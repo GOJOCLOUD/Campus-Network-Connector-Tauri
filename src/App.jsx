@@ -6,6 +6,7 @@ import ClickPanel from './panels/ClickPanel'
 import KeyboardPanel from './panels/KeyboardPanel'
 import RenameDialog from './panels/RenameDialog'
 import UserAgreementDialog from './panels/UserAgreementDialog'
+import PermissionGuide from './panels/PermissionGuide'
 import { USER_AGREEMENT_MD, TRIAL_SECONDS } from './lib/user-agreement'
 
 // cnc API helper — maps to window.cnc IPC calls
@@ -51,6 +52,9 @@ function App() {
   const [trialUsed, setTrialUsed] = useState(false)
   const [isUserAgreementOpen, setIsUserAgreementOpen] = useState(false)
   const [userAgreementMode, setUserAgreementMode] = useState('view')
+  // 「权限指引」小页面(2026-10-26):键盘面板的小问号、以及功能失败时的
+  // 「查看权限指引」都进这里 —— 讲解不再散在界面上(ADR-0031)。
+  const [isPermissionGuideOpen, setIsPermissionGuideOpen] = useState(false)
   const [activationUiMessage, setActivationUiMessage] = useState('')
   const refreshLockRef = useRef(false)
 
@@ -597,14 +601,30 @@ function App() {
     featureStatus,
     onToggleFeature: toggleFeature,
     // 「辅助功能」授权状态:不做成占一整条的大横幅,只在第 4 页放一个小问号
-    // (红=还不能用,绿=可以用),点一下直接跳到系统设置。
+    // (红=还不能用,绿=可以用)。点一下**不再直接跳系统设置**,
+    // 而是打开「权限指引」小页面 —— 那里把各功能要的权限列全了(ADR-0031)。
     // **只有 macOS 有「辅助功能」这回事**(Windows 的 SendInput 不需要授权),
     // 所以 Windows 上这个小问号根本不出现,免得误报红色。
     showAccessibilityBadge: isMac,
     accessibilityTrusted: isMac
       ? (nativeStatus ? nativeStatus.accessibilityTrusted === true : null)
       : null,
+    onOpenPermissionGuide: () => setIsPermissionGuideOpen(true),
+  }
+
+  const permissionGuideProps = {
+    open: isPermissionGuideOpen,
+    onClose: () => setIsPermissionGuideOpen(false),
+    accessibilityTrusted: isMac
+      ? (nativeStatus ? nativeStatus.accessibilityTrusted === true : null)
+      : null,
+    // Tauri 的录制用 **ListenOnly** tap ⇒ **不需要**「辅助功能」权限
+    // (commands/native/recording.rs 里明写「比 Electron 版少一道坎」)。
+    // Electron 那份用主动 tap ⇒ 需要。两个 App 传的值不同。
+    recordingNeedsAccessibility: false,
     onOpenAccessibilitySettings: () => cnc.openAccessibilitySettings?.(),
+    onOpenAutomationSettings: () => cnc.openAutomationSettings?.(),
+    onOpenSafari: () => cnc.openSafari?.(),
   }
 
   const renameDialogProps = {
@@ -706,6 +726,8 @@ function App() {
 <RenameDialog {...renameDialogProps} />
 
 <UserAgreementDialog {...userAgreementDialogProps} />
+
+<PermissionGuide {...permissionGuideProps} />
     </div>
   )
 }

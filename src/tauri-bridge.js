@@ -287,6 +287,11 @@ function installTauriBridge() {
     fitWindowToContent: () => fitWindow(),
     // 打开「系统设置 → 隐私与安全性 → 辅助功能」
     openAccessibilitySettings: () => invoke('open_accessibility_settings'),
+    // 「权限指引」小页面用的另外两个入口(ADR-0031)
+    //   · 自动化(控制 Safari)—— Safari 复制修复的第二道门
+    //   · 打开 Safari —— Safari 自己的开关没有 URL 可直达,只能送到门口
+    openAutomationSettings: () => invoke('open_automation_settings'),
+    openSafari: () => invoke('open_safari'),
 
     // Activation
     getActivationSnapshot: () => invoke('get_activation_snapshot'),

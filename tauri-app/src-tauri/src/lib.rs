@@ -363,6 +363,52 @@ fn open_accessibility_settings() -> Result<(), String> {
     }
 }
 
+/// 打开「系统设置 → 隐私与安全性 → 自动化」。
+///
+/// Safari 复制修复靠 Apple Events 控制 Safari ⇒ macOS 的「自动化」授权是**第二道门**
+/// (第一道是 Safari 自己的「允许来自 Apple Events 的 JavaScript」,那个没有 URL 可直达)。
+/// 「权限指引」页要能把人直接送到这一页,所以单独给一个命令。
+///
+/// ⚠️ 这里只保证 URL 被系统接受并打开系统设置;具体落在哪个面板没法在程序里断言
+/// —— 所以「权限指引」页同时写了**逐级的文字路径**,那是准绳,按钮只是省一步路。
+#[tauri::command]
+fn open_automation_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开系统设置失败:{}", e))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("只有 macOS 有「自动化」设置页".to_string())
+    }
+}
+
+/// 打开 Safari。
+///
+/// Safari 的「允许来自 Apple Events 的 JavaScript」在**菜单栏的「开发」**里,
+/// 没有任何 URL 能直达那个菜单 ⇒ 只能把人送到 Safari 门口,
+/// 剩下三步由「权限指引」页把路径写清楚(设置 → 高级 → 开发)。
+#[tauri::command]
+fn open_safari() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-a")
+            .arg("Safari")
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开 Safari 失败:{}", e))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("只有 macOS 有 Safari".to_string())
+    }
+}
+
 /// Safari 复制修复 —— 只有 macOS 有(靠 Apple Events)。
 /// 命令照样注册,Windows 上明确报"不支持",而不是让前端报"命令不存在"。
 #[tauri::command]
@@ -498,6 +544,8 @@ pub fn run() {
             window_maximize,
             window_fit_to_content,
             open_accessibility_settings,
+            open_automation_settings,
+            open_safari,
             appcmd::get_activation_snapshot,
             appcmd::start_trial,
             appcmd::save_license,

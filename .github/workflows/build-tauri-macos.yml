@@ -79,7 +79,7 @@ jobs:
       # 这两条要读**构建出来的 dist/**(真正装进 App 的那份前端),
       # 所以必须放在 "Build frontend" 之后。
       - name: UI regression test
-        run: node --test tools/verify/verify-panel-transition.cjs tools/verify/verify-recording-ui.cjs
+        run: node --test tools/verify/verify-panel-transition.cjs tools/verify/verify-recording-ui.cjs tools/verify/verify-permission-guide.cjs
 
       # ⚠️ 2026-10-26:原先这里的「Chromium extension build + e2e test」整步已移除 ——
       #    mac 线只支持 Safari(Apple Events 注入),Chromium 扩展路线整体删除(ADR-0030)。
