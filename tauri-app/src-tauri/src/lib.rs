@@ -102,11 +102,6 @@ fn diag_report(app: tauri::AppHandle, info: serde_json::Value) {
                     // 因「落在这个窗口上」被丢掉的点击次数 ——
                     // 让「为什么少」看得见(界面上也会显示这个数)。
                     "recordingExcludedClicks": commands::native::rec::excluded_click_count(),
-                    // 前台状态 —— 真机上看到 `recordingFocusAgeMs` 是 -1
-                    // 就说明「窗口 focus 事件」压根没推到原生层(接线断了),
-                    // 跟排除判定本身无关。
-                    "recordingWindowActive": commands::native::rec::window_active(),
-                    "recordingFocusAgeMs": commands::native::rec::last_focus_age_ms(),
                     // 录制时的「排除矩形」(自身窗口的屏幕坐标范围)——
                     // 落在它里面的点击不记。没它就没法查
                     // "点自己界面上的按钮为什么被记成一次点击"。

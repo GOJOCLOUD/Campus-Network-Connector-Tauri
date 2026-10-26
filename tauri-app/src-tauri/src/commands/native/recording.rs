@@ -161,17 +161,6 @@ fn focus_age_ms() -> f64 {
         .unwrap_or(f64::INFINITY)
 }
 
-/// 距上次成为前台过了多久(毫秒);**-1 = 从来没在前台过**。
-///
-/// 给诊断用:真机上看到 -1 就说明「窗口 focus 事件」压根没推到原生层
-/// (接线断了),不是判定逻辑的问题。
-pub fn last_focus_age_ms() -> f64 {
-    match *recorder().focus_at.lock().unwrap() {
-        Some(t) => t.elapsed().as_secs_f64() * 1000.0,
-        None => -1.0,
-    }
-}
-
 /// 因「落在这个窗口上」被丢掉的点击次数(诊断用)。
 ///
 /// 让「为什么少」**看得见**:界面上会显示这个数,用户能自己核对
@@ -530,17 +519,10 @@ impl Drop for FrontmostGuard {
 pub fn diagnose_exclusion(rect: Option<[f64; 4]>, point: (f64, f64)) -> serde_json::Value {
     let rec = recorder();
 
-    // 先记下**真实**的前台状态 —— 自检接下来要摆弄它,
-    // 不先存下来的话,输出里看到的就是自检摆出来的假值。
-    //
-    // `focusAgeMs` = -1 表示「从来没在前台过」⇒ **窗口 focus 事件没推到原生层**
-    // (接线断了),跟排除判定本身无关。
-    // 守卫:离开本函数时**自动还原**前台状态。
+        // 守卫:离开本函数时**自动还原**前台状态。
     // 不还原的话:自检一跑,这个 App 就以为自己**不是前台**、而且**从来没在前台过**
     // ⇒ 后面录制时点「结束」按钮**不会**被排除 ⇒ 被记成一次外部点击。
     let _guard = FrontmostGuard::take();
-    let real_window_active = recorder().window_active.load(Ordering::SeqCst);
-    let real_focus_age_ms = last_focus_age_ms();
 
     // ① 对照组:不排除 —— 合成点击应该被记下来
     set_exclude_rect(None);
@@ -583,10 +565,6 @@ pub fn diagnose_exclusion(rect: Option<[f64; 4]>, point: (f64, f64)) -> serde_js
         "background": background,
         "posted": posted1 && posted2 && posted3,
         "conclusive": control > 0,
-        // 真机上的接线状态(在自检摆弄之前取的)
-        "windowActive": real_window_active,
-        "focusAgeMs": real_focus_age_ms,
-        "wiringOk": real_focus_age_ms >= 0.0,
         "rect": rect,
         "point": [point.0, point.1],
     })
@@ -672,7 +650,7 @@ mod tests {
         assert!(recorder().focus_at.lock().unwrap().is_some());
 
         // 还原之后,「点自己界面上的按钮」照样会被排除
-        assert!(should_exclude(true, recorder().window_active.load(Ordering::SeqCst), last_focus_age_ms()));
+        assert!(should_exclude(true, recorder().window_active.load(Ordering::SeqCst), focus_age_ms()));
     }
 
     #[test]
