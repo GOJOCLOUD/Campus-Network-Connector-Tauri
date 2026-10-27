@@ -380,6 +380,100 @@ pub fn find_pending_hotkey<K: Copy>(
         .find_map(|(key, _)| match_hotkey(to_primary(*key), mods).map(|hk| (*key, hk)))
 }
 
+// ── 全局热键的归属仲裁 ────────────────────────────────────────────
+
+/// 月份名 → 月份数(`ps -o lstart=` 输出的是英文月份缩写)。
+const MONTHS: [(&str, i64); 12] = [
+    ("Jan", 1),
+    ("Feb", 2),
+    ("Mar", 3),
+    ("Apr", 4),
+    ("May", 5),
+    ("Jun", 6),
+    ("Jul", 7),
+    ("Aug", 8),
+    ("Sep", 9),
+    ("Oct", 10),
+    ("Nov", 11),
+    ("Dec", 12),
+];
+
+/// 把 `ps -o lstart=` 的输出解析成一个**可比较的整数**。
+///
+/// 形如 `Tue Oct 27 08:38:40 2026` ⇒ `20261027083840`。
+///
+/// ## 为什么用整数而不是字符串
+///
+/// 只比**先后**,不比绝对时刻 ⇒ 拼成「年+月+日+时分秒」的整数最省事,
+/// 而且**不受时区/夏令时**影响(两边读的是同一台机器上 `ps` 吐的同一个
+/// 字符串,只比大小)。
+///
+/// 解析不了 ⇒ `None`(调用方据此**保守让位**)。
+pub fn parse_lstart(text: &str) -> Option<i64> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let month = MONTHS
+        .iter()
+        .find(|(name, _)| *name == parts[1])
+        .map(|(_, m)| *m)?;
+    let day: i64 = parts[2].parse().ok()?;
+    let year: i64 = parts[4].parse().ok()?;
+    let time: Vec<&str> = parts[3].split(':').collect();
+    if time.len() != 3 {
+        return None;
+    }
+    let hour: i64 = time[0].parse().ok()?;
+    let minute: i64 = time[1].parse().ok()?;
+    let second: i64 = time[2].parse().ok()?;
+    if day <= 0 || year <= 0 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some(
+        year * 10_000_000_000
+            + month * 100_000_000
+            + day * 1_000_000
+            + hour * 10_000
+            + minute * 100
+            + second,
+    )
+}
+
+/// 该不该拥有全局热键(**纯判定**)。
+///
+/// ## 规则
+///
+/// 1. **起得更早的拥有**(启动时刻小 = 早);
+/// 2. 启动时刻**完全相同**(同一秒启动)⇒ **pid 小的拥有** ——
+///    保证同一时刻**有且只有一个**拥有者,不会出现「都让 ⇒ 谁都不拥有」。
+///
+/// ## 为什么是「启动时刻」而不是「运行时长」
+///
+/// `ps -o etime=`(运行时长)是**活的** —— 每秒跳一次。两个版本各自读
+/// 「我和对方」,两次读到的值可能差一秒 ⇒ **算出来的结论可能不一致** ⇒
+/// 有一瞬间两边都以为该自己拥有 ⇒ 双回放。
+///
+/// `ps -o lstart=`(绝对启动时刻)是**死的** —— 一辈子不变 ⇒ 两个版本读到
+/// 的是**同一组数** ⇒ 结论**必然一致**。
+///
+/// 与 Electron 版 `shortcut-ownership.cjs` 的 `decideHotkeyOwner` **同口径**
+/// (见 ADR-0039)。
+pub fn decide_hotkey_owner(
+    mine_start_key: i64,
+    theirs_start_key: i64,
+    mine_pid: i32,
+    theirs_pid: i32,
+) -> bool {
+    if mine_start_key < theirs_start_key {
+        return true; // 我起得更早
+    }
+    if mine_start_key > theirs_start_key {
+        return false; // 对方起得更早
+    }
+    mine_pid < theirs_pid // 同一秒 ⇒ pid 兜底
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,4 +751,60 @@ mod tests {
 
     /// 回头认的时间窗(两秒足够覆盖"三个键连着按")。
     const WINDOW: Duration = Duration::from_millis(2000);
+
+    // ── 归属仲裁 ──────────────────────────────────────────────
+
+    /// `ps -o lstart=` 的输出要能解析成一个**可比较的整数**。
+    #[test]
+    fn lstart_解析成可比较的整数() {
+        let key = parse_lstart("Tue Oct 27 08:38:40 2026").expect("解析不了");
+        assert_eq!(key, 2026_10_27_08_38_40);
+    }
+
+    /// 日期是个位数时 `ps` 会打成两个空格("Oct  6")⇒ 也要认得出。
+    #[test]
+    fn lstart_日个位数带两个空格也认得出() {
+        let key = parse_lstart("Mon Oct  6 22:00:31 2026").expect("解析不了");
+        assert_eq!(key, 2026_10_06_22_00_31);
+    }
+
+    /// 解析不了 ⇒ `None`(调用方据此**保守让位**),不能瞎猜一个值。
+    #[test]
+    fn lstart_解析不了返回空() {
+        assert!(parse_lstart("").is_none());
+        assert!(parse_lstart("garbage").is_none());
+        assert!(parse_lstart("Tue Zzz 27 08:38:40 2026").is_none());
+    }
+
+    /// **先后顺序必须对**:起得更早 ⇒ 整数更小。
+    /// (2026-10-26 真的踩过:第一版用 `etime` 且比较方向写反了 ⇒
+    ///  后起的那个反而拥有,与文档写的规则相反。)
+    #[test]
+    fn lstart_起得更早的整数更小() {
+        let earlier = parse_lstart("Tue Oct 27 08:38:40 2026").unwrap();
+        let later = parse_lstart("Tue Oct 27 08:39:40 2026").unwrap();
+        assert!(earlier < later);
+        let prev_day = parse_lstart("Mon Oct 26 23:59:59 2026").unwrap();
+        assert!(prev_day < earlier);
+    }
+
+    /// 起得更早的拥有全局热键。
+    #[test]
+    fn 起得更早的拥有() {
+        assert!(decide_hotkey_owner(100, 200, 10, 20));
+    }
+
+    /// 起得更晚的让位。
+    #[test]
+    fn 起得更晚的让位() {
+        assert!(!decide_hotkey_owner(200, 100, 10, 20));
+    }
+
+    /// 同一秒启动 ⇒ 按 pid 兜底(小的赢)——
+    /// 保证同一时刻**有且只有一个**拥有者,不会出现「都让 ⇒ 谁都不拥有」。
+    #[test]
+    fn 同一秒启动按pid兜底() {
+        assert!(decide_hotkey_owner(100, 100, 10, 20));
+        assert!(!decide_hotkey_owner(100, 100, 20, 10));
+    }
 }

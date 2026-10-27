@@ -54,6 +54,14 @@ fn diag_report(app: tauri::AppHandle, info: serde_json::Value) {
                 "shortcuts".to_string(),
                 serde_json::json!({
                     "registered": registered_shortcuts(),
+                    // 全局热键归谁:'self' = 本版本;'other-edition' = 另一个版本在跑,
+                    // 本版本**主动让出**(macOS 允许多个 App 登记同一个全局热键
+                    // ⇒ 两个版本会同时响应 ⇒ 双回放)。
+                    "owner": match HOTKEY_OWNER.load(std::sync::atomic::Ordering::SeqCst) {
+                        1 => "self",
+                        2 => "other-edition",
+                        _ => "unknown",
+                    },
                     "defaultExecute": SHORTCUT_DEFAULT_EXECUTE,
                     "paste": SHORTCUT_PASTE,
                     "tap": tap_state,
@@ -753,7 +761,22 @@ pub fn run() {
                     });
                 }
             }
+            //
+            // ⚠️ 所有权仲裁:两个版本同时跑时,**起得更早的那个**拥有全局热键
+            // (macOS 允许多个 App 登记同一个全局热键 ⇒ 两个都登记 ⇒ 两个都响应
+            //  ⇒ 「默认执行」回放两遍、「剪贴板直入」敲两遍)。
+            // 详见 `should_own_hotkeys` / `sync_hotkey_ownership`。
+            //
+            // ⚠️ macOS **不在这里**登记 —— 登记交给 `sync_hotkey_ownership` 决定。
+            // 先无条件登记、之后才让位的话,中间那一小段时间**两个版本都登记着**
+            // ⇒ 那一瞬间按下快捷键会**双响应**。
+            #[cfg(not(target_os = "macos"))]
             register_global_shortcuts(app.handle());
+            #[cfg(target_os = "macos")]
+            {
+                sync_hotkey_ownership(app.handle());
+                spawn_hotkey_ownership_poller(app.handle().clone());
+            }
             // macOS:菜单(⌘Q 退出 / 编辑菜单)与窗口层级(screen-saver)
             #[cfg(target_os = "macos")]
             {
@@ -800,6 +823,155 @@ pub fn run() {
         });
 }
 
+/// 全局热键归谁(0 = 未知;1 = 本版本;2 = 另一个版本)。
+static HOTKEY_OWNER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// 当前是不是**登记着**全局热键。
+static HOTKEYS_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 每隔多久重查一次全局热键的所有权(毫秒)。
+const HOTKEY_OWNERSHIP_POLL_MS: u64 = 3000;
+
+/// 另一个版本(Electron)的进程 id。
+///
+/// `None` = 没在跑;`Some(None)` = **查不了**(pgrep 出错)。
+///
+/// ## 为什么要在意
+///
+/// macOS 允许**多个 App 登记同一个全局热键** —— Carbon `RegisterEventHotKey`
+/// 的文档原文:「The same hot key can, however, be registered by multiple
+/// applications.」⇒ 两个版本都登记 ⌃S / ⌃D ⇒ **两个都会触发**:
+/// 「默认执行」会**回放两遍**(往用户屏幕上点两遍)、
+/// 「剪贴板直入」会把内容**敲两遍**。
+///
+/// ⇒ 同一台机器上两个版本同时跑时,**只能有一个拥有全局热键**。
+///
+/// ## 怎么查
+///
+/// 按**进程名**查:Electron 版的可执行文件在 `模拟输入.app` 里、叫「模拟输入」,
+/// 与本版(`simuinput-tauri`)**不会互相误命中**。
+///
+/// `pgrep` 退出码:0 = 匹配到了;1 = 没有匹配(没在跑);2/3 = 出错 ⇒ 查不了。
+#[cfg(target_os = "macos")]
+fn other_edition_pid() -> Option<Option<i32>> {
+    match std::process::Command::new("/usr/bin/pgrep")
+        .args(["-f", "模拟输入\\.app/Contents/MacOS/模拟输入"])
+        .output()
+    {
+        Ok(out) => match out.status.code() {
+            Some(0) => {
+                let first = out
+                    .stdout
+                    .split(|b| *b == b'\n')
+                    .filter(|s| !s.is_empty())
+                    .next()
+                    .and_then(|s| std::str::from_utf8(s).ok())
+                    .and_then(|s| s.trim().parse::<i32>().ok());
+                Some(first)
+            }
+            Some(1) => Some(None), // 没有匹配 ⇒ 没在跑
+            _ => None,             // 出错 ⇒ 查不了
+        },
+        Err(_) => None, // 连 pgrep 都跑不了 ⇒ 查不了
+    }
+}
+
+/// 某个进程的**启动时刻**(`ps -o lstart=`)。
+///
+/// ## 为什么是 `lstart` 而不是 `etime`
+///
+/// `etime`(运行时长)是**活的** —— 每秒跳一次。两个版本各自读「我和对方」,
+/// 两次读到的值可能差一秒 ⇒ **算出来的结论可能不一致** ⇒
+/// 有一瞬间两边都以为该自己拥有 ⇒ 双回放。
+///
+/// `lstart` 是**死的** —— 启动时刻一辈子不变 ⇒ 两个版本读到的是**同一组数**
+/// ⇒ 结论**必然一致** ⇒ 同一时刻有且只有一个拥有者。
+///
+/// **越小 = 起得越早。** 查不到 ⇒ `-1`。
+#[cfg(target_os = "macos")]
+fn process_start_key(pid: i32) -> i64 {
+    let out = match std::process::Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return -1,
+    };
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match nativecmd::hotkey_core::parse_lstart(&text) {
+        Some(key) => key,
+        None => -1,
+    }
+}
+
+/// 本版本**该不该拥有**全局热键。
+///
+/// ## 规则
+///
+/// 同一台机器上两个版本同时跑时,**起得更早的那个拥有**:
+/// - 另一个版本没在跑 ⇒ 本版本拥有;
+/// - 两个都在跑 ⇒ **本版本启动得更早** ⇒ 本版本拥有;
+/// - 同一秒启动 ⇒ 按 pid 兜底(保证**有且只有一个**拥有者);
+/// - 查不了(进程查不到 / 启动时刻取不到)⇒ **让位** ——
+///   宁可本版本不登记,也不要两个版本一起响应(双回放比「没反应」严重得多)。
+///
+/// ## 为什么要比「起得更早」而不是「谁先看到对方」
+///
+/// 「检测到对方在跑就让位」两边同时做 ⇒ **互相让位 ⇒ 谁都不拥有**
+/// (实测踩过:两个 App 都开着时快捷键全哑)。比启动时间才有**仲裁**:
+/// 同一时刻一定有一个更早 ⇒ 一定有且只有一个拥有者。
+///
+/// ## 判定本身在 `native::hotkey_core::decide_hotkey_owner`(纯函数,能单独测)
+#[cfg(target_os = "macos")]
+fn should_own_hotkeys() -> bool {
+    match other_edition_pid() {
+        Some(None) => true,  // 另一个版本没在跑 ⇒ 本版本拥有
+        None => false,       // 查不了 ⇒ 保守让位
+        Some(Some(other)) => {
+            let mine = process_start_key(std::process::id() as i32);
+            let theirs = process_start_key(other);
+            if mine < 0 || theirs < 0 {
+                return false; // 取不到启动时刻 ⇒ 保守让位
+            }
+            nativecmd::hotkey_core::decide_hotkey_owner(
+                mine,
+                theirs,
+                std::process::id() as i32,
+                other,
+            )
+        }
+    }
+}
+
+/// 按「谁起得更早」同步全局热键的所有权。
+///
+/// 同一时刻**一定只有一个拥有者** —— 这靠 `should_own_hotkeys()` 的仲裁
+/// (比进程启动时间),不靠「谁先看到对方」(那样两边会互相让位 ⇒ 谁都不拥有)。
+#[cfg(target_os = "macos")]
+fn sync_hotkey_ownership(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    let own = should_own_hotkeys();
+    HOTKEY_OWNER.store(if own { 1 } else { 2 }, Ordering::SeqCst);
+    if own && !HOTKEYS_REGISTERED.swap(true, Ordering::SeqCst) {
+        register_global_shortcuts(app);
+        eprintln!("[shortcut] 本版本拥有全局热键");
+    } else if !own && HOTKEYS_REGISTERED.swap(false, Ordering::SeqCst) {
+        unregister_global_shortcuts(app);
+        eprintln!("[shortcut] 另一个版本起得更早 ⇒ 本版本让出全局热键");
+    }
+}
+
+/// 每 3 秒重查一次所有权 —— 两个版本都在跑时「起得更早的那个」拥有;
+/// **一方退出后,另一方在 3 秒内自动接管**(不用重开 App)。
+#[cfg(target_os = "macos")]
+fn spawn_hotkey_ownership_poller(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(HOTKEY_OWNERSHIP_POLL_MS));
+        sync_hotkey_ownership(&app);
+    });
+}
+
 /// 注册全局快捷键(**系统的全局热键** —— 两个平台都在这条路上)。
 ///
 /// - **macOS**:Carbon `RegisterEventHotKey`(2026-10-26 起走这条)。
@@ -812,9 +984,7 @@ fn register_global_shortcuts(app: &tauri::AppHandle) {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
     let gs = app.global_shortcut();
-    let mut keys = vec![SHORTCUT_DEFAULT_EXECUTE];
-    #[cfg(target_os = "macos")]
-    keys.push(SHORTCUT_PASTE);
+    let keys = shortcut_keys();
 
     let mut ok_list: Vec<String> = Vec::new();
     for key in keys {
@@ -858,6 +1028,34 @@ const SHORTCUT_DEFAULT_EXECUTE: &str = "Control+S";
 /// 2026-10-26 更正:别的软件的 ⌃D 是**它自己应用内**的快捷键,
 /// **不占系统全局热键表** ⇒ 各走各的,不打架(详见 ADR-0024)。
 const SHORTCUT_PASTE: &str = "Control+D";
+
+/// 注销全局热键(让位时)。
+///
+/// 让位不是「注销了就没了」—— 另一个版本退出后,归属轮询会把它**重新登记**。
+fn unregister_global_shortcuts(app: &tauri::AppHandle) {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+    let gs = app.global_shortcut();
+    for key in shortcut_keys() {
+        if let Some(shortcut) = parse_shortcut(key) {
+            let _ = gs.unregister(shortcut);
+        }
+    }
+    let slot = REGISTERED_SHORTCUTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut v) = slot.lock() {
+        *v = Vec::new();
+    }
+}
+
+/// 本版本要登记哪些组合键。
+///
+/// macOS 有两个(⌃S / ⌃D);Windows 只有 ⌃S(那边不做「剪贴板直入」)。
+fn shortcut_keys() -> Vec<&'static str> {
+    let mut keys = vec![SHORTCUT_DEFAULT_EXECUTE];
+    #[cfg(target_os = "macos")]
+    keys.push(SHORTCUT_PASTE);
+    keys
+}
 
 /// 把组合键字符串解析成插件的 Shortcut。
 fn parse_shortcut(key: &str) -> Option<tauri_plugin_global_shortcut::Shortcut> {

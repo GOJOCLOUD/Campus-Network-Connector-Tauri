@@ -79,18 +79,19 @@ test('macOS 也走登记式(那条 cfg 限制不能还在)', () => {
     ),
     'register_global_shortcuts 仍被 #[cfg(not(target_os = "macos"))] 挡着 —— macOS 上没登记'
   );
-  // 调用点同样不能被挡。
-  assert.ok(
-    !/#\[cfg\(\s*not\s*\(\s*target_os\s*=\s*"macos"\s*\)\s*\)\]\s*\n\s*register_global_shortcuts\(/.test(
-      libRs
-    ),
-    '调用点仍被 #[cfg(not(target_os = "macos"))] 挡着 —— macOS 上没登记'
-  );
-  // 而且 macOS 上**真的调了**。
+  // ⚠️ macOS 上的登记**必须走归属仲裁**(`sync_hotkey_ownership`):
+  // 先无条件登记、之后才让位的话,中间那一小段时间**两个版本都登记着**
+  // ⇒ 那一瞬间按下快捷键会**双响应**。
   assert.match(
     libRs,
-    /register_global_shortcuts\(app\.handle\(\)\);/,
-    '没有调用 register_global_shortcuts() —— 快捷键压根没登记'
+    /fn sync_hotkey_ownership\([\s\S]{0,400}?register_global_shortcuts\(app\)/,
+    'macOS 上的登记没有走归属仲裁 —— 有一段两个版本都登记着 ⇒ 会双响应'
+  );
+  // setup 里那条**直接**调用只给非 macOS 用。
+  assert.match(
+    libRs,
+    /#\[cfg\(not\(target_os\s*=\s*"macos"\)\)\]\s*\n\s*register_global_shortcuts\(app\.handle\(\)\);/,
+    'setup 里那条直接调用没限定在非 macOS —— macOS 会先无条件登记再让位 ⇒ 有一段双响应'
   );
 });
 
@@ -166,5 +167,114 @@ test('界面文案写的是 ⌃D', () => {
   assert.ok(
     !line.includes('shiftKey'),
     `KeyD 的判定里还带着 Shift: ${line.trim()} —— 键位已经改成只要 Control`
+  );
+});
+
+test('全局热键的归属有仲裁(否则两个版本会同时响应)', () => {
+  // macOS 允许多个 App 登记同一个全局热键(Carbon `RegisterEventHotKey` 的文档:
+  //「The same hot key can, however, be registered by multiple applications.」)
+  // ⇒ 两个版本都登记 ⌃S / ⌃D ⇒ **两个都会触发**
+  // ⇒ 「默认执行」回放两遍(往用户屏幕上点两遍)、「剪贴板直入」敲两遍。
+  //
+  // ⇒ 规则:**起得更早的那个拥有**。
+  // ⚠️ 不能只做「检测到对方在跑就让位」—— 两边同时做会**互相让位**
+  // ⇒ 谁都不拥有(实测踩过:两个 App 都开着时快捷键全哑)。
+  // ⇒ 必须有**仲裁**:比进程启动时间(`ps -o etime=`),谁更早谁拥有。
+  assert.match(
+    libRs,
+    /fn should_own_hotkeys\(\)\s*->\s*bool/,
+    '没有归属判定 —— 两个版本会同时响应 ⌃S / ⌃D'
+  );
+  assert.match(
+    libRs,
+    /fn other_edition_pid\(\)/,
+    '没有「另一个版本的进程 id」的检测'
+  );
+  // 检测按**进程名**查 Electron 版(与本版的进程名不会互相误命中)。
+  assert.match(
+    libRs,
+    /pgrep[\s\S]{0,400}模拟输入/,
+    '检测不是按 Electron 版的进程名查的 —— 认错了对象'
+  );
+  // 仲裁必须比**启动时刻**,而且判定得走**纯函数**——
+  // 方向对不对只有这样才验得了(第一版就把方向写反了)。
+  assert.match(
+    libRs,
+    /fn process_start_key\(pid:\s*i32\)\s*->\s*i64/,
+    '没有取进程启动时刻的函数 —— 没法比「谁起得更早」'
+  );
+  assert.match(
+    libRs,
+    /decide_hotkey_owner\(\s*mine,\s*theirs,\s*std::process::id\(\) as i32,\s*other,?\s*\)/,
+    '归属判定没有走统一的判定函数 —— 方向对不对没人验得了'
+  );
+  // ⚠️ 不能用 `etime`(运行时长):它是**活的**,每秒跳一次 ⇒
+  // 两个版本各自读到的数可能不同 ⇒ 算出来的结论可能不一致 ⇒
+  // 有一瞬间两边都以为该自己拥有 ⇒ 双响应。
+  assert.doesNotMatch(
+    libRs,
+    /"etime="/,
+    "还在用 `ps -o etime=`(运行时长)—— 两次读到的值可能不同 ⇒ 结论可能不一致 ⇒ 会双响应"
+  );
+  assert.match(
+    libRs,
+    /"lstart="/,
+    '没有用 `ps -o lstart=`(绝对启动时刻)—— 两次读到的值必然相同'
+  );
+  // 纯判定在 `hotkey_core.rs` 里 ⇒ 方向由**单测**盯着(cargo test --lib 会跑)。
+  assert.match(
+    coreRs,
+    /pub fn decide_hotkey_owner\(/,
+    'hotkey_core.rs 里没有归属判定函数 —— 方向没人验'
+  );
+  assert.match(
+    coreRs,
+    /pub fn parse_lstart\(/,
+    'hotkey_core.rs 里没有 lstart 解析函数 —— 解析不了会让归属判定瞎猜'
+  );
+  assert.match(
+    coreRs,
+    /fn 起得更早的拥有\(\)/,
+    '归属判定没有「起得更早的拥有」的单测 —— 方向反了没人知道'
+  );
+  assert.match(
+    coreRs,
+    /fn 起得更晚的让位\(\)/,
+    '归属判定没有「起得更晚的让位」的单测 —— 方向反了没人知道'
+  );
+  assert.match(
+    coreRs,
+    /fn 同一秒启动按pid兜底\(\)/,
+    '归属判定没有「同一秒按 pid 兜底」的单测 —— 会同时拥有 ⇒ 双响应'
+  );
+  // 拿到所有权 ⇒ 登记;让位 ⇒ 注销(不然旧的还留着)。
+  assert.match(
+    libRs,
+    /fn sync_hotkey_ownership\(/,
+    '没有同步归属的函数 —— 登记/注销不会跟着所有权走'
+  );
+  assert.match(
+    libRs,
+    /own\s*&&\s*!HOTKEYS_REGISTERED\.swap\(true[\s\S]{0,200}?register_global_shortcuts\(app\)/,
+    '拿到所有权时没有登记全局热键'
+  );
+  assert.match(
+    libRs,
+    /!own\s*&&\s*HOTKEYS_REGISTERED\.swap\(false[\s\S]{0,200}?unregister_global_shortcuts\(app\)/,
+    '让位时没有注销全局热键 —— 两个版本仍会同时响应'
+  );
+  // 要能自愈:一方退出后另一方自动接管 ⇒ 得定期重查。
+  assert.match(
+    libRs,
+    /fn spawn_hotkey_ownership_poller\(/,
+    '没有定期重查归属的线程 —— 一方退出后另一个不会接管(得重开 App)'
+  );
+  // ⚠️ 光盯「线程函数**存在**」不够 —— 线程体里必须**真的在循环重查**。
+  // (变异自检里真的漏过一次:把循环体改成直接 return,判据照样绿。)
+  const poller = libRs.slice(libRs.indexOf('fn spawn_hotkey_ownership_poller'));
+  assert.match(
+    poller.slice(0, poller.indexOf('\n}')),
+    /loop\s*\{[\s\S]{0,400}?sync_hotkey_ownership\(&app\)/,
+    '归属轮询线程没有在循环里调 sync_hotkey_ownership —— 不会自愈'
   );
 });
