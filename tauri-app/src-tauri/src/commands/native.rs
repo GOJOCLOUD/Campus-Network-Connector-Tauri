@@ -200,6 +200,22 @@ pub fn send_text(text: String) -> Result<bool, String> {
     imp::send_text(text)
 }
 
+/// 当前**前台** App 的名字(拿不到 ⇒ 空串)。
+///
+/// 合成按键是往 **HID** 打的 ⇒ 送给「当时最前面的那个 App」。
+/// 「按了快捷键没反应」有好几种完全不同的原因(送错地方 / 送到了但被丢事件),
+/// 光看「已键入 N 个字符」分不出来 —— **前台是谁**才是定位的那一栏。
+pub fn frontmost_app_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        macos::frontmost_app_name().unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        String::new()
+    }
+}
+
 /// 发送按键(键码 + 修饰键标志)。
 ///
 /// flags 位:1=shift 2=control 4=alt 8=command/win。

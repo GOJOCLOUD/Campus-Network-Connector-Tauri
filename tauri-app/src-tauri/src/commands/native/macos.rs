@@ -79,12 +79,28 @@ pub fn mouse_get_position() -> Result<(f64, f64), String> {
     Ok((p.x, p.y))
 }
 
+/// 逐字键入时**每个字之间的间隔**(毫秒)。
+///
+/// ## 为什么必须有间隔
+///
+/// 背靠背连发合成按键时,接收方 App 的事件队列会被**冲掉** ——
+/// 表现是「命令返回成功、日志写着『已键入 N 个字符』,但屏幕上什么都没出现」。
+///
+/// ⇒ Electron 版(`mac-coregraphics/src/main.mm` 的 `SendText`)每字之间
+/// `sleep(30ms)`;**本文件必须与它同口径**(两个版本是同一件工具,
+/// 原生层虽各写各的,行为要一致 —— 见 ADR-0039)。
+///
+/// ⚠️ 这个值**不是**调优出来的,是「不丢事件」的底线;调小会开始丢字。
+pub const KEY_TYPING_INTERVAL_MS: u64 = 30;
+
 /// 发送文本(按 Unicode 逐字敲入,跨输入法可用)。
 pub fn send_text(text: String) -> Result<bool, String> {
     if text.is_empty() {
         return Ok(true);
     }
     require_accessibility("键入文本")?;
+    // 事件源**建一次**复用(Electron 版同口径:建一次,循环里复用)。
+    let source = event_source()?;
     for ch in text.chars() {
         let mut buf = [0u16; 2];
         let mut utf16 = [0u16; 2];
@@ -94,16 +110,41 @@ pub fn send_text(text: String) -> Result<bool, String> {
             n += 1;
         }
         // 按 keydown 写字符串 + 一次 keyup
-        let event = CGEvent::new_keyboard_event(event_source()?, 0, true)
+        let event = CGEvent::new_keyboard_event(source.clone(), 0, true)
             .map_err(|_| "创建键盘事件失败".to_string())?;
         event.set_string_from_utf16_unchecked(&buf[..n]);
         event.post(CGEventTapLocation::HID);
-        let up = CGEvent::new_keyboard_event(event_source()?, 0, false)
+        let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
             .map_err(|_| "创建键盘事件失败".to_string())?;
         up.set_string_from_utf16_unchecked(&buf[..n]);
         up.post(CGEventTapLocation::HID);
+        // ⚠️ 每字之间必须留间隔(Electron 版是 30ms)——
+        // 连发会被接收方**丢事件**,用户看到的就是「按了没反应」。
+        std::thread::sleep(std::time::Duration::from_millis(KEY_TYPING_INTERVAL_MS));
     }
     Ok(true)
+}
+
+/// 当前**前台** App 的名字(拿不到 ⇒ `None`)。
+///
+/// ## 为什么要有
+///
+/// 合成按键是往 **HID** 打的 ⇒ 送给「当时最前面的那个 App」。
+/// 「按了快捷键没反应」有好几种完全不同的原因,光看「已键入 N 个字符」
+/// 分不出来 —— 到底是送到了**谁**那儿,只有这里能回答:
+///
+/// - 送到了**本 App 自己**(面板在前台)⇒ 字符进了自己的窗口,用户当然看不到;
+/// - 送到了**别的 App** ⇒ 要看那个 App 收不收合成事件;
+/// - 送到了目标 App 但**被丢事件**⇒ 间隔问题(见 [`KEY_TYPING_INTERVAL_MS`])。
+///
+/// ⇒ 这一栏进命中记录(`shortcut-hits.json`),下次一按就能定位。
+#[cfg(target_os = "macos")]
+pub fn frontmost_app_name() -> Option<String> {
+    use objc2_app_kit::NSWorkspace;
+    let workspace = NSWorkspace::sharedWorkspace();
+    let app = workspace.frontmostApplication()?;
+    let name = app.localizedName()?;
+    Some(name.to_string())
 }
 
 /// 发送按键(keycode + 修饰键标志)。

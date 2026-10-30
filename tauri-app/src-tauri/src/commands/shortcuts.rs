@@ -45,7 +45,31 @@ pub fn record_shortcut_hit(key: &str, outcome: &str) {
 /// `flags` 是那一下按键的事件标志位(只有事件 tap 回调拿得到)——
 /// 记下来是为了回答"到底什么样的事件被当成了快捷键"。
 pub fn record_shortcut_hit_detail(key: &str, outcome: &str, flags: Option<u64>) {
-    let id = push_hit(key, outcome, flags);
+    let id = push_hit(key, outcome, flags, None);
+    crate::commands::native::run_on_main_thread_detached(move || {
+        let label = crate::commands::native::current_input_source_info()
+            .map(|info| {
+                format!(
+                    "{}({})",
+                    info.name,
+                    if info.is_ascii { "ASCII" } else { "非ASCII" }
+                )
+            })
+            .unwrap_or_else(|e| format!("读不到:{}", e));
+        fill_hit_input_source(id, &label);
+    });
+}
+
+/// 记一次快捷键命中(**带前台 App 名**)。
+///
+/// ## 为什么多这一栏
+///
+/// 合成按键往 **HID** 打 ⇒ 送给「当时最前面的那个 App」。
+/// 命中记录里只有「已键入 N 个字符」的话,分不出来是
+/// **送错了地方**还是**送到了但被丢事件**—— 这两者的修法完全不同。
+/// ⇒ 把「前台是谁」记下来,下次一按就能定位。
+pub fn record_shortcut_hit_front(key: &str, outcome: &str, front_app: &str) {
+    let id = push_hit(key, outcome, None, Some(front_app));
     crate::commands::native::run_on_main_thread_detached(move || {
         let label = crate::commands::native::current_input_source_info()
             .map(|info| {
@@ -102,7 +126,7 @@ pub fn flush_hits_to_disk() {
 }
 
 /// 先落一条命中(输入源待回填),返回它的编号。
-fn push_hit(key: &str, outcome: &str, flags: Option<u64>) -> u64 {
+fn push_hit(key: &str, outcome: &str, flags: Option<u64>, front_app: Option<&str>) -> u64 {
     let id = HIT_SEQ.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut v) = HITS.lock() {
         v.push(serde_json::json!({
@@ -112,6 +136,9 @@ fn push_hit(key: &str, outcome: &str, flags: Option<u64>) -> u64 {
             "outcome": outcome,
             // 事件标志位(十六进制)——只有事件 tap 回调拿得到。
             "flags": flags.map(|f| format!("0x{:x}", f)),
+            // **前台 App 名** —— 合成按键送给的是「当时最前面的那个 App」;
+            // 这一栏是分「送错地方」与「被丢事件」的唯一依据。
+            "frontApp": front_app.unwrap_or(""),
             // 主线程读完输入源后回填这一栏。
             "inputSource": "",
         }));
@@ -204,8 +231,31 @@ pub fn trigger_default_execute(app: &AppHandle) -> Result<(), String> {
 ///
 /// 只有 macOS 有这套打法(要切输入源);Windows 那边是直接送 Unicode 字符,
 /// 没有等价物 —— 和 Electron 版一样,那边不注册这个快捷键。
+///
+/// ## ⚠️ 整个动作在**后台线程**里做
+///
+/// 逐字键入每字 30ms(Electron 版同口径),66 个字 ≈ **2 秒**。
+/// 这个函数是被**全局热键回调**调用的(插件的回调跑在主线程上)——
+/// 在主线程上干等 2 秒 ⇒ 窗口假死、看起来像 App 死了。
 #[cfg(target_os = "macos")]
 pub fn trigger_pinyin_from_clipboard(app: &AppHandle) -> Result<(), String> {
+    let app = app.clone();
+    thread::spawn(move || {
+        if let Err(e) = do_pinyin_from_clipboard(&app) {
+            eprintln!("[shortcut] 剪贴板直输失败: {}", e);
+        }
+    });
+    Ok(())
+}
+
+/// ⌃D 的实际动作(跑在后台线程里)。
+#[cfg(target_os = "macos")]
+fn do_pinyin_from_clipboard(app: &AppHandle) -> Result<(), String> {
+    // **先记下前台是哪个 App** —— 合成按键送给的是「当时最前面的那个 App」。
+    // 不记这一栏的话,命中记录里只有「已键入 N 个字符」,
+    // 分不出来是**送错了地方**还是**送到了但被丢事件**(两者的修法完全不同)。
+    let front = crate::commands::native::frontmost_app_name();
+
     let settings = crate::commands::app::get_settings(app.clone()).unwrap_or(serde_json::json!({}));
     let source = settings
         .get("pinyinSources")
@@ -223,7 +273,7 @@ pub fn trigger_pinyin_from_clipboard(app: &AppHandle) -> Result<(), String> {
     };
     let text = text.trim().to_string();
     if text.is_empty() {
-        record_shortcut_hit("⌃D", "剪贴板是空的");
+        record_shortcut_hit_front("⌃D", "剪贴板是空的", &front);
         return Ok(());
     }
 
@@ -243,11 +293,15 @@ pub fn trigger_pinyin_from_clipboard(app: &AppHandle) -> Result<(), String> {
 
     match crate::commands::native::send_text(text.clone()) {
         Ok(_) => {
-            record_shortcut_hit("⌃D", &format!("已键入 {} 个字符", text.chars().count()));
+            record_shortcut_hit_front(
+                "⌃D",
+                &format!("已键入 {} 个字符", text.chars().count()),
+                &front,
+            );
             Ok(())
         }
         Err(e) => {
-            record_shortcut_hit("⌃D", &format!("键入失败: {}", e));
+            record_shortcut_hit_front("⌃D", &format!("键入失败: {}", e), &front);
             Err(e)
         }
     }

@@ -50,7 +50,7 @@ core-foundation-sys = "0.8"
 core-graphics = "0.24"
 objc2 = "0.6"
 objc2-foundation = "0.3"
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSScreen", "NSPasteboard", "NSEvent", "NSAppleScriptExtensions", "NSApplication", "NSMenu", "NSView", "NSGraphics", "NSResponder"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSScreen", "NSPasteboard", "NSEvent", "NSAppleScriptExtensions", "NSApplication", "NSMenu", "NSView", "NSGraphics", "NSResponder", "NSWorkspace", "NSRunningApplication"] }
 objc2-carbon = "0.3"
 # keepalive 每 3 分钟发一次 HTTPS 请求(与 Electron 版 main.js 的 pingNetwork 同口径)。
 # Windows 线不做 keepalive(ADR-0012),所以这个依赖只挂在 macOS 上,Windows 包不带它。

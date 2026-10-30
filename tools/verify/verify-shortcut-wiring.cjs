@@ -46,6 +46,8 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 const libRs = read('tauri-app/src-tauri/src/lib.rs');
 const hotkeyRs = read('tauri-app/src-tauri/src/commands/native/hotkey.rs');
 const coreRs = read('tauri-app/src-tauri/src/commands/native/hotkey_core.rs');
+const macosRs = read('tauri-app/src-tauri/src/commands/native/macos.rs');
+const shortcutsRs = read('tauri-app/src-tauri/src/commands/shortcuts.rs');
 const appJsx = read('src/App.jsx');
 const guideJsx = read('src/panels/PermissionGuide.jsx');
 
@@ -276,5 +278,65 @@ test('全局热键的归属有仲裁(否则两个版本会同时响应)', () => 
     poller.slice(0, poller.indexOf('\n}')),
     /loop\s*\{[\s\S]{0,400}?sync_hotkey_ownership\(&app\)/,
     '归属轮询线程没有在循环里调 sync_hotkey_ownership —— 不会自愈'
+  );
+});
+
+test('逐字键入每字之间要有间隔(连发会被接收方丢事件)', () => {
+  // ⚠️ 2026-10-30 真的踩过:这一条**漏了**,而 Electron 版一直有
+  // (那边是 `mac-coregraphics/src/main.mm` 的 `kKeyTypingIntervalMs = 30`)。
+  // ⇒ Tauri 版把 66 个中文字符**背靠背连发**(132 个事件、中间零间隔),
+  // 接收方 App 的事件队列被冲掉 ⇒ **屏幕上什么都没出现**,
+  // 而本机日志写着「已键入 66 个字符」(命令返回成功,事件被系统丢了)。
+  // 用户看到的现象就是「⌃D 触发不了」。
+  //
+  // ⇒ 两个版本是同一件工具,原生层虽各写各的,**行为必须一致**。
+  assert.match(
+    macosRs,
+    /pub const KEY_TYPING_INTERVAL_MS:\s*u64\s*=\s*30;/,
+    '没有把「每字间隔」提成常量,或者值不是 30 —— 与 Electron 版不同口径'
+  );
+  // 间隔必须**真的用在 send_text 的循环里**(常量摆在那儿没用等于没有)。
+  const sendText = macosRs.slice(macosRs.indexOf('pub fn send_text'));
+  assert.match(
+    sendText.slice(0, sendText.indexOf('\n}')),
+    /sleep\([^)]*KEY_TYPING_INTERVAL_MS[^)]*\)/,
+    'send_text 的循环里没有按 KEY_TYPING_INTERVAL_MS 停顿 —— 连发会被接收方丢事件'
+  );
+});
+
+test('⌃D 的键入要跑在后台线程(每字 30ms × 几十个字 ≈ 2 秒)', () => {
+  // 逐字键入 66 个字 ≈ 2 秒。这个动作是被**全局热键回调**调用的
+  // (插件回调跑在主线程上)⇒ 在主线程上干等 ⇒ 窗口假死、看起来像 App 死了。
+  assert.match(
+    shortcutsRs,
+    /pub fn trigger_pinyin_from_clipboard\([^)]*\)[^{]*\{[\s\S]{0,400}?thread::spawn\(/,
+    '⌃D 的动作没有放到后台线程 —— 键入期间窗口会假死'
+  );
+});
+
+test('命中记录里要带「前台是哪个 App」', () => {
+  // 合成按键往 **HID** 打 ⇒ 送给「当时最前面的那个 App」。
+  // 命中记录里只有「已键入 N 个字符」的话,分不出来是
+  // **送错了地方**还是**送到了但被丢事件** —— 两者的修法完全不同。
+  // ⇒ 「前台是谁」这一栏是定位的唯一依据(2026-10-30 就是靠它才定位到的)。
+  assert.match(
+    shortcutsRs,
+    /"frontApp":\s*front_app\.unwrap_or\(""\)/,
+    '命中记录里没有「前台 App」这一栏 —— 分不清送错地方还是被丢事件'
+  );
+  assert.match(
+    shortcutsRs,
+    /pub fn record_shortcut_hit_front\(/,
+    '没有带前台 App 的命中记录函数'
+  );
+  assert.match(
+    macosRs,
+    /pub fn frontmost_app_name\(\)/,
+    '没有读前台 App 的函数 —— 拿不到「前台是谁」'
+  );
+  assert.match(
+    shortcutsRs,
+    /frontmost_app_name\(\)/,
+    '⌃D 的动作没有记下前台 App'
   );
 });
