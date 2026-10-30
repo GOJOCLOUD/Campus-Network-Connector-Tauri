@@ -48,6 +48,7 @@ const hotkeyRs = read('tauri-app/src-tauri/src/commands/native/hotkey.rs');
 const coreRs = read('tauri-app/src-tauri/src/commands/native/hotkey_core.rs');
 const macosRs = read('tauri-app/src-tauri/src/commands/native/macos.rs');
 const shortcutsRs = read('tauri-app/src-tauri/src/commands/shortcuts.rs');
+const nativeRs = read('tauri-app/src-tauri/src/commands/native.rs');
 const appJsx = read('src/App.jsx');
 const guideJsx = read('src/panels/PermissionGuide.jsx');
 
@@ -281,31 +282,87 @@ test('全局热键的归属有仲裁(否则两个版本会同时响应)', () => 
   );
 });
 
-test('逐字键入**每字之间不留间隔**(延迟只加在第一个字之前)', () => {
-  // 2026-10-30 用户口径(同 Electron 版):
-  // > 「为什么每个字的延迟都出现了?你要加上也是用加第一个字之前的间隔呀」
+test('逐字键入的间隔**可调**;0 = 整串一次发', () => {
+  // ⚠️ 2026-10-30 **用户实测**:间隔 0(背靠背连发)⇒ **接收方 App 把事件丢掉** ——
+  // 命中记录写着「已键入 28 个字符」,屏幕上一个字都没有。
+  // ⇒ 「每字 30ms」是**必需的**(不是调优出来的),但它太慢(84 字 ≈ 2.5 秒)。
+  // ⇒ 做法:间隔做成**可调**设置(`keyTypingIntervalMs`,默认 30 = 验证过能用的值);
+  //   并且 **0 = 整串用一次多字符事件发出** —— 接收方只收到少量事件 ⇒ 不会被冲掉,
+  //   也没有「一个字一个字慢慢冒」。
   //
-  // ⇒ 每字之间**不要间隔**;延迟**只加在第一个字之前**(切输入源后等 300ms)。
-  //
-  // ⚠️ 撤回「每字 30ms」的理由:那条「连发会被接收方丢事件」**从没 A/B 证实过**;
-  //   真机实测(2026-10-30)证明真因是**目标输入框没有键盘焦点**,与间隔无关。
-  //
-  // ⚠️ 判据**限定在 send_text 的函数体里**(别处本来就有 sleep,全文件搜会误命中)。
+  // ⚠️ 判据限定在 **send_text 的函数体**里(同一文件别处本来就有 thread::sleep)。
   const sendText = macosRs.slice(macosRs.indexOf('pub fn send_text'));
   const body = sendText.slice(0, sendText.indexOf('\n}'));
-  assert.doesNotMatch(
-    body,
-    /thread::sleep\s*\(/,
-    'send_text 的循环里又有每字停顿了 —— 用户口径:延迟只加在第一个字之前'
-  );
-  // 「第一个字之前的间隔」必须还在:⌃D 路径切完 ASCII 输入源等 300ms。
-  const doPinyin = shortcutsRs.slice(shortcutsRs.indexOf('fn do_pinyin_from_clipboard'));
+  // ① 间隔是**参数**
   assert.match(
-    doPinyin.slice(0, doPinyin.indexOf('\n}')),
-    /thread::sleep\(std::time::Duration::from_millis\(300\)\)/,
-    '切到 ASCII 输入源之后的 300ms 等待没了 —— 那才是「第一个字之前的间隔」'
+    body,
+    /pub fn send_text\(text: String, interval_ms: u64\)/,
+    'send_text 没有「每字间隔」参数 —— 间隔必须可调'
+  );
+  // ② 默认值 30(两仓必须同口径)
+  assert.match(
+    nativeRs,
+    /pub const KEY_TYPING_DEFAULT_INTERVAL_MS: u64 = 30;/,
+    '默认每字间隔不是 30 —— 与 Electron 版不同口径'
+  );
+  // ②' 缺省 fallback 必须**用常量名** —— 写成字面量的话,
+  //     以后把常量改了这里不会跟着变(调不动间隔的暗坑)。
+  assert.match(
+    nativeRs,
+    /interval_ms\.unwrap_or\(KEY_TYPING_DEFAULT_INTERVAL_MS\)/,
+    '缺省间隔写死了字面量 —— 改了常量不生效'
+  );
+  // ③ 逐字停顿用**传进来的**间隔
+  assert.match(
+    body,
+    /thread::sleep\(std::time::Duration::from_millis\(interval_ms\)\)/,
+    '逐字停顿没有用传入的间隔 —— 间隔调不动'
+  );
+  // ④ 间隔 == 0 ⇒ 整串一次发(不是背靠背连发)
+  assert.match(
+    body,
+    /if interval_ms == 0/,
+    '没有「间隔 0 ⇒ 整串一次发」这条路 —— 0 会被背靠背连发发出去(接收方会丢)'
+  );
+  // 块大小两仓必须同口径(32)
+  // ⚠️ 常量住在 **macos.rs** —— 分块是 CoreGraphics 专属的
+  //   (Windows 走 SendInput 整批,本来就没有「每字」这回事)。
+  assert.match(
+    macosRs,
+    /pub const KEY_TYPING_BULK_CHUNK_UNITS: usize = 32;/,
+    '整串一次发的块大小不是 32 —— 与 Electron 版不同口径'
+  );
+  // 分块的**调用点**在 send_text 体内(否则"整串一次发"可能没走分块)
+  assert.match(
+    body,
+    /utf16_chunks\(/,
+    '整串一次发没有走分块 —— 长文本可能超事件容量'
+  );
+  // 分块的**实现**在辅助函数里 ⇒ 判据要盯它的函数体(别全文件搜字符串)
+  const chunkFn = macosRs.slice(macosRs.indexOf('fn utf16_chunks'));
+  const chunkBody = chunkFn.slice(0, chunkFn.indexOf('\n}'));
+  assert.match(
+    chunkBody,
+    /KEY_TYPING_BULK_CHUNK_UNITS/,
+    '分块函数没有用统一的块大小常量 —— 两仓口径会漂'
+  );
+  // 代理对保护:emoji 被劈成半个字符是最典型的坏结果
+  // ⚠️ 判据匹配**代码形态**而不是字面量 —— 同一函数里那行注释
+  //   本来就写着「高代理(0xD800..=0xDBFF)不能落在块尾」,
+  //   搜字面量会被注释误命中 ⇒ 把真正的保护删掉也照样绿。
+  assert.match(
+    chunkBody,
+    /0xD800\.\.=0xDBFF\)\.contains\(&last\)/,
+    '分块没有保护代理对(高代理 0xD800..=0xDBFF)—— emoji 会被劈成半个字符'
+  );
+  // ⑤ ⌃D 路径从设置里读间隔
+  assert.match(
+    shortcutsRs,
+    /\.get\("keyTypingIntervalMs"\)/,
+    '⌃D 路径没有从设置里读「每字间隔」'
   );
 });
+
 
 test('⌃D 的键入要跑在后台线程(切输入源 + 键入都不该占着主线程)', () => {
   // 这个动作是被**全局热键回调**调用的(插件回调跑在主线程上)⇒

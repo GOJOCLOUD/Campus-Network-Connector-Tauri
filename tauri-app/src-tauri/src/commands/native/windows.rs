@@ -82,7 +82,7 @@ pub fn mouse_get_position() -> Result<(f64, f64), String> {
 }
 
 /// 发送文本(按 Unicode 逐字敲入,跨输入法可用)。
-pub fn send_text(text: String) -> Result<bool, String> {
+pub fn send_text(text: String, _interval_ms: u64) -> Result<bool, String> {
     if text.is_empty() {
         return Ok(true);
     }

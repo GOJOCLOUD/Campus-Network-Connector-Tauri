@@ -291,7 +291,15 @@ fn do_pinyin_from_clipboard(app: &AppHandle) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
 
-    match crate::commands::native::send_text(text.clone()) {
+    // 每字间隔从设置里读(默认 30;**0 = 整串一次发**)。
+    // ⚠️ 实测:间隔 0(背靠背连发)会被接收方 App **丢掉** ⇒ 0 反而是「不生效」。
+    let interval_ms = settings
+        .get("keyTypingIntervalMs")
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v <= 100)
+        .unwrap_or(crate::commands::native::KEY_TYPING_DEFAULT_INTERVAL_MS);
+
+    match crate::commands::native::send_text(text.clone(), Some(interval_ms)) {
         Ok(_) => {
             record_shortcut_hit_front(
                 "⌃D",

@@ -259,7 +259,7 @@ where
         if let Some(list) = inputs {
             if let Some(Some(text)) = list.get(i) {
                 thread::sleep(Duration::from_millis(BEFORE_TEXT_MS));
-                if let Err(e) = native::send_text(text.clone()) {
+                if let Err(e) = native::send_text(text.clone(), None) {
                     if error.is_empty() {
                         error = e;
                     }

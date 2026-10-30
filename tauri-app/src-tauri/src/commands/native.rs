@@ -194,10 +194,22 @@ pub fn mouse_get_position() -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "x": x, "y": y }))
 }
 
-/// 发送文本(按 Unicode 逐字敲入,跨输入法可用)。
+/// 逐字键入的**默认**每字间隔(毫秒)。
+///
+/// ⚠️ 这个值**不是**调优出来的:实测(2026-10-30)背靠背连发(间隔 0)时,
+/// 接收方 App 会把事件**丢掉** —— 命中记录写着「已键入 N 个字符」,
+/// 而屏幕上什么都没有。⇒ **0 不是「更快」,是「不生效」**。
+///
+/// 0 也有别的含义:**整串一次发**(见 `macos.rs` 的 `send_text`)。
+pub const KEY_TYPING_DEFAULT_INTERVAL_MS: u64 = 30;
+
+/// 发送文本(按 Unicode 键入,跨输入法可用)。
+///
+/// `interval_ms`:**0 = 整串一次发**;>0 = 逐字发、每字间隔这么多毫秒。
+/// 不传 ⇒ 用 [`KEY_TYPING_DEFAULT_INTERVAL_MS`]。
 #[tauri::command]
-pub fn send_text(text: String) -> Result<bool, String> {
-    imp::send_text(text)
+pub fn send_text(text: String, interval_ms: Option<u64>) -> Result<bool, String> {
+    imp::send_text(text, interval_ms.unwrap_or(KEY_TYPING_DEFAULT_INTERVAL_MS))
 }
 
 /// 当前**前台** App 的名字(拿不到 ⇒ 空串)。

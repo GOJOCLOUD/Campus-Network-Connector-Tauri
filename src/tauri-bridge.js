@@ -417,7 +417,11 @@ function installTauriBridge() {
       //  两边因此对"立刻键入"的处理不一致,这里按 Electron 的口径改成 `??`。)
       const wait = Math.max(0, Number(delaySeconds ?? 3)) * 1000;
       await new Promise((r) => setTimeout(r, wait));
-      await invoke('send_text', { text: value });
+      // 每字间隔与后端 ⌃D 路径**同一个设置**(默认 30;0 = 整串一次发)
+      let cfg = await invoke('get_settings').catch(() => null);
+      const rawIv = Number(cfg && cfg.keyTypingIntervalMs);
+      const iv = Number.isFinite(rawIv) && rawIv >= 0 && rawIv <= 100 ? Math.floor(rawIv) : 30;
+      await invoke('send_text', { text: value, intervalMs: iv });
       return { status: 'success', message: `将在 ${delaySeconds ?? 3} 秒后开始输入` };
     },
 

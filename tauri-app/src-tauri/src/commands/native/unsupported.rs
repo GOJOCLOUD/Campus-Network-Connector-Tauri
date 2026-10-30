@@ -15,7 +15,7 @@ pub fn mouse_get_position() -> Result<(f64, f64), String> {
     Err(unsupported("读取鼠标位置"))
 }
 
-pub fn send_text(_text: String) -> Result<bool, String> {
+pub fn send_text(_text: String, _interval_ms: u64) -> Result<bool, String> {
     Err(unsupported("发送文本"))
 }
 

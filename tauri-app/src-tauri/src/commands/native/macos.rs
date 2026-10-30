@@ -79,33 +79,50 @@ pub fn mouse_get_position() -> Result<(f64, f64), String> {
     Ok((p.x, p.y))
 }
 
-/// 逐字键入:**每字之间不留间隔**(2026-10-30 用户口径)。
+/// 逐字键入的**每字间隔**(毫秒);**0 = 整串一次发**。
 ///
-/// > 「为什么每个字的延迟都出现了?你要加上也是用加第一个字之前的间隔呀」
+/// ## 两种投递方式
 ///
-/// ⇒ 延迟**只加在第一个字之前**(切到 ASCII 输入源后等 300ms;
-///   界面「开始输入」那条路径额外等 3 秒),
-///   **每字之间不再停顿** —— 整段应当一次性打完,不是一个字一个字慢慢冒。
+/// - `interval_ms > 0`:逐字发,每字之间停 `interval_ms` 毫秒。
+///   ⚠️ 间隔**不能是 0** —— 实测(2026-10-30):背靠背连发时接收方 App
+///   会把事件**丢掉**(命中记录写着「已键入 N 个字符」,屏幕上什么都没有)。
+///   ⇒ 0 不是「更快」,是「不生效」。
+/// - `interval_ms == 0`:**整串一次发** —— 一个 keydown + 一个 keyup,
+///   unicode 字符串里带整段文本(按 32 个 UTF-16 单元分块,不拆散代理对)。
+///   接收方只收到**少量**事件 ⇒ 不会被冲掉,也没有「一个字一个字慢慢冒」。
 ///
-/// ## 为什么撤掉「每字 30ms」
-///
-/// 这里原来有个 `= 30` 的每字间隔常量,理由是「背靠背连发合成按键时,
-/// 接收方 App 的事件队列会被冲掉」。⚠️ **那只是推断,从来没 A/B 证实过**;
-/// 真机实测(2026-10-30)证明「⌃D 触发不了」的真因是**目标输入框没有键盘焦点**
-/// —— 与间隔无关。
-///
-/// ⚠️ **Electron 版必须与本文件同口径**(那边是
-/// `mac-coregraphics/src/main.mm` 的 `SendText`):两个版本是同一件工具,
-/// 原生层虽各写各的,行为要一致 —— 见 ADR-0039。
+/// ⚠️ 两仓必须同口径(Electron 是 `mac-coregraphics/src/main.mm` 的 `SendText`)
+/// —— 见 ADR-0039。
+pub const KEY_TYPING_BULK_CHUNK_UNITS: usize = 32;
 
-/// 发送文本(按 Unicode 逐字敲入,跨输入法可用)。
-pub fn send_text(text: String) -> Result<bool, String> {
+/// 发送文本(按 Unicode 键入,跨输入法可用)。
+///
+/// `interval_ms`:**0 = 整串一次发**;>0 = 逐字发、每字间隔这么多毫秒。
+pub fn send_text(text: String, interval_ms: u64) -> Result<bool, String> {
     if text.is_empty() {
         return Ok(true);
     }
     require_accessibility("键入文本")?;
     // 事件源**建一次**复用(Electron 版同口径:建一次,循环里复用)。
     let source = event_source()?;
+
+    if interval_ms == 0 {
+        // 整串一次发:unicode 字符串里带整段文本,按 32 个 UTF-16 单元分块,
+        // **不拆散代理对**(emoji 之类会被劈成半个字符)。
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        for chunk in utf16_chunks(&utf16) {
+            let event = CGEvent::new_keyboard_event(source.clone(), 0, true)
+                .map_err(|_| "创建键盘事件失败".to_string())?;
+            event.set_string_from_utf16_unchecked(chunk);
+            event.post(CGEventTapLocation::HID);
+            let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
+                .map_err(|_| "创建键盘事件失败".to_string())?;
+            up.set_string_from_utf16_unchecked(chunk);
+            up.post(CGEventTapLocation::HID);
+        }
+        return Ok(true);
+    }
+
     for ch in text.chars() {
         let mut buf = [0u16; 2];
         let mut utf16 = [0u16; 2];
@@ -123,11 +140,37 @@ pub fn send_text(text: String) -> Result<bool, String> {
             .map_err(|_| "创建键盘事件失败".to_string())?;
         up.set_string_from_utf16_unchecked(&buf[..n]);
         up.post(CGEventTapLocation::HID);
-        // ⚠️ 这里**不要**加每字之间的停顿(2026-10-30 用户口径):
-        //    延迟只加在第一个字之前,每字之间应当背靠背发出去。
+        // 每字之间停一下(实测:不能是 0,背靠背连发会被接收方丢掉)
+        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
     }
     Ok(true)
 }
+
+/// 把 UTF-16 切片切成**不拆散代理对**的块(每块 ≤ 32 个单元)。
+fn utf16_chunks(units: &[u16]) -> Vec<&[u16]> {
+    let mut out: Vec<&[u16]> = Vec::new();
+    let mut i = 0usize;
+    while i < units.len() {
+        let mut end = i + KEY_TYPING_BULK_CHUNK_UNITS;
+        if end > units.len() {
+            end = units.len();
+        }
+        if end < units.len() {
+            let last = units[end - 1];
+            // 高代理(0xD800..=0xDBFF)不能落在块尾,否则下一块从低代理开始
+            if (0xD800..=0xDBFF).contains(&last) {
+                end -= 1;
+            }
+        }
+        if end <= i {
+            end = i + 1;
+        }
+        out.push(&units[i..end]);
+        i = end;
+    }
+    out
+}
+
 
 /// 当前**前台** App 的名字(拿不到 ⇒ `None`)。
 ///
