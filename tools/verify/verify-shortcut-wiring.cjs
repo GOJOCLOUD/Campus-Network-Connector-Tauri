@@ -281,32 +281,35 @@ test('全局热键的归属有仲裁(否则两个版本会同时响应)', () => 
   );
 });
 
-test('逐字键入每字之间要有间隔(连发会被接收方丢事件)', () => {
-  // ⚠️ 2026-10-30 真的踩过:这一条**漏了**,而 Electron 版一直有
-  // (那边是 `mac-coregraphics/src/main.mm` 的 `kKeyTypingIntervalMs = 30`)。
-  // ⇒ Tauri 版把 66 个中文字符**背靠背连发**(132 个事件、中间零间隔),
-  // 接收方 App 的事件队列被冲掉 ⇒ **屏幕上什么都没出现**,
-  // 而本机日志写着「已键入 66 个字符」(命令返回成功,事件被系统丢了)。
-  // 用户看到的现象就是「⌃D 触发不了」。
+test('逐字键入**每字之间不留间隔**(延迟只加在第一个字之前)', () => {
+  // 2026-10-30 用户口径(同 Electron 版):
+  // > 「为什么每个字的延迟都出现了?你要加上也是用加第一个字之前的间隔呀」
   //
-  // ⇒ 两个版本是同一件工具,原生层虽各写各的,**行为必须一致**。
-  assert.match(
-    macosRs,
-    /pub const KEY_TYPING_INTERVAL_MS:\s*u64\s*=\s*30;/,
-    '没有把「每字间隔」提成常量,或者值不是 30 —— 与 Electron 版不同口径'
-  );
-  // 间隔必须**真的用在 send_text 的循环里**(常量摆在那儿没用等于没有)。
+  // ⇒ 每字之间**不要间隔**;延迟**只加在第一个字之前**(切输入源后等 300ms)。
+  //
+  // ⚠️ 撤回「每字 30ms」的理由:那条「连发会被接收方丢事件」**从没 A/B 证实过**;
+  //   真机实测(2026-10-30)证明真因是**目标输入框没有键盘焦点**,与间隔无关。
+  //
+  // ⚠️ 判据**限定在 send_text 的函数体里**(别处本来就有 sleep,全文件搜会误命中)。
   const sendText = macosRs.slice(macosRs.indexOf('pub fn send_text'));
+  const body = sendText.slice(0, sendText.indexOf('\n}'));
+  assert.doesNotMatch(
+    body,
+    /thread::sleep\s*\(/,
+    'send_text 的循环里又有每字停顿了 —— 用户口径:延迟只加在第一个字之前'
+  );
+  // 「第一个字之前的间隔」必须还在:⌃D 路径切完 ASCII 输入源等 300ms。
+  const doPinyin = shortcutsRs.slice(shortcutsRs.indexOf('fn do_pinyin_from_clipboard'));
   assert.match(
-    sendText.slice(0, sendText.indexOf('\n}')),
-    /sleep\([^)]*KEY_TYPING_INTERVAL_MS[^)]*\)/,
-    'send_text 的循环里没有按 KEY_TYPING_INTERVAL_MS 停顿 —— 连发会被接收方丢事件'
+    doPinyin.slice(0, doPinyin.indexOf('\n}')),
+    /thread::sleep\(std::time::Duration::from_millis\(300\)\)/,
+    '切到 ASCII 输入源之后的 300ms 等待没了 —— 那才是「第一个字之前的间隔」'
   );
 });
 
-test('⌃D 的键入要跑在后台线程(每字 30ms × 几十个字 ≈ 2 秒)', () => {
-  // 逐字键入 66 个字 ≈ 2 秒。这个动作是被**全局热键回调**调用的
-  // (插件回调跑在主线程上)⇒ 在主线程上干等 ⇒ 窗口假死、看起来像 App 死了。
+test('⌃D 的键入要跑在后台线程(切输入源 + 键入都不该占着主线程)', () => {
+  // 这个动作是被**全局热键回调**调用的(插件回调跑在主线程上)⇒
+  // 在主线程上干等(切输入源后的 300ms + 逐字键入)⇒ 窗口假死、看起来像 App 死了。
   assert.match(
     shortcutsRs,
     /pub fn trigger_pinyin_from_clipboard\([^)]*\)[^{]*\{[\s\S]{0,400}?thread::spawn\(/,
