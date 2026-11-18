@@ -299,6 +299,56 @@ impl Latch {
     pub fn is_blocked(&self) -> bool {
         self.blocked
     }
+
+    /// **兜底**:轮询「物理上 Control 现在按着没有」。
+    ///
+    /// ## 为什么需要它(2026-11-02 实测事故)
+    ///
+    /// 解锁原本**只有**一条路:事件边沿(只读 tap 送来的「Control 松开」)。
+    /// 那一条路会丢:
+    /// - 系统把 tap 关掉(超时 / 用户输入)—— 之后的边沿一个都没有;
+    /// - tap 重建窗口内发生的按键收不到;
+    /// - 安全输入(session 级 tap 收不到事件)期间一个事件都没有。
+    ///
+    /// 丢一次 ⇒ latch 永远锁着 ⇒ 快捷键**永久失灵**,界面一句提示都没有。
+    /// 实测就是这个形态:`diag.json` 里 `tap.alive=true` 但 `latchArmed=false`,
+    /// ⌃D 连着命中 14 次之后再按就没反应了(2026-11-01 13:14→13:16 命中 14 次,
+    /// 之后 6 小时零命中)。
+    ///
+    /// 这一路是**直接问系统「现在按着没有」**,不依赖任何事件 ⇒ 丢不了。
+    ///
+    /// ## 规则
+    ///
+    /// - 物理上 Control **还按着** ⇒ 什么都不做(闩锁继续锁着,
+    ///   「按住 Ctrl 连按不连发」的保护不能丢);
+    /// - 物理上 Control **没按着** 且闩锁正锁着 ⇒ **强制解锁**。
+    ///
+    /// ## 为什么「锁着」这个前提是安全的
+    ///
+    /// 闩锁只在**触发过一次**之后才锁上,而触发意味着用户刚按下了
+    /// Control+字母 ⇒ 「锁着」本身就说明「Control 刚才按着过」。
+    /// 这时候物理状态说「没按着」,就是「用户已经松开了,而我们把那次
+    /// 松开的事件丢了」⇒ 解锁是对的。
+    ///
+    /// ## 方向是**单向**的
+    ///
+    /// 轮询只负责「松开」,不负责「按下」——「按下」仍由事件边沿负责。
+    /// 反过来做有两个坏处:
+    /// ① 轮询读到「按着」不代表用户**刚**按过(也可能是别的 App 合成的修饰键);
+    /// ② 那会把「按住 Ctrl 连按不连发」的保护弄丢。
+    ///
+    /// 返回 `true` = 这次兜底把闩锁解锁了。
+    pub fn on_ctrl_poll(&mut self, held: bool) -> bool {
+        if held {
+            return false; // 还按着 ⇒ 什么都不做
+        }
+        if !self.blocked {
+            return false; // 本来就没锁 ⇒ 没什么可解
+        }
+        self.blocked = false;
+        self.armed = true;
+        true
+    }
 }
 
 impl Default for Latch {
@@ -806,5 +856,100 @@ mod tests {
     fn 同一秒启动按pid兜底() {
         assert!(decide_hotkey_owner(100, 100, 10, 20));
         assert!(!decide_hotkey_owner(100, 100, 20, 10));
+    }
+
+    // ── 兜底解锁(2026-11-02 实测事故)──────────────────────────────
+    //
+    // 事故形态:⌃D 连着命中 14 次之后再按就没反应了。
+    // App 自己落的 diag.json 里 `tap.alive=true` 但 `latchArmed=false`
+    // ⇒ 观察器活着,闩锁锁着 ⇒ 插件回调照常触发,但被**静默拒掉**。
+    //
+    // 根因:解锁**只有**一条路(事件边沿),而那一条路会丢 ——
+    // tap 被系统关掉 / 重建窗口内的按键 / 安全输入期间一个事件都没有。
+    // 丢一次 ⇒ 永远锁着 ⇒ 快捷键**永久失灵**。
+    //
+    // 兜底:直接问系统「物理上 Control 现在按着没有」(轮询),不依赖任何事件。
+
+    /// 事件边沿丢了一次「松开」,兜底轮询把闩锁解锁。
+    #[test]
+    fn 轮询能把卡住的闩锁解锁() {
+        let mut latch = Latch::new();
+        latch.on_ctrl_change(true); // Control 按下
+        assert!(latch.try_fire_any(), "第一次应该放行");
+        assert!(!latch.is_armed(), "触发之后就不该还武装着");
+        assert!(latch.is_blocked(), "触发之后就是锁着的");
+
+        // ⚠️ 这一下「Control 松开」的**事件边沿丢了** —— 什么都没来。
+        // 兜底轮询看到物理上 Control 已经没按着 ⇒ 强制解锁。
+        assert!(latch.on_ctrl_poll(false), "兜底轮询应该把闩锁解锁");
+        assert!(latch.is_armed(), "解锁之后必须重新武装");
+        assert!(!latch.is_blocked(), "解锁之后不该还锁着");
+        assert!(latch.try_fire_any(), "再按一次必须还能触发 —— 这就是修复的那件事");
+    }
+
+    /// 物理上 Control 还按着时,轮询**不能**解锁。
+    ///
+    /// 这是「按住 Ctrl 连按不连发」的保护:轮询只负责松开方向。
+    #[test]
+    fn 物理上还按着时轮询不解锁() {
+        let mut latch = Latch::new();
+        latch.on_ctrl_change(true);
+        assert!(latch.try_fire_any());
+        assert!(!latch.on_ctrl_poll(true), "还按着就不该解锁");
+        assert!(!latch.is_armed(), "还按着就必须继续锁着");
+        assert!(!latch.try_fire_any(), "还按着就不许再触发");
+    }
+
+    /// 闩锁本来没锁时,轮询不动它。
+    #[test]
+    fn 没锁着时轮询不动闩锁() {
+        let mut latch = Latch::new();
+        assert!(!latch.on_ctrl_poll(false), "本来没锁,不用解锁");
+        assert!(latch.is_armed(), "状态不能被改坏");
+        assert!(!latch.is_blocked());
+    }
+
+    /// 「按住连按不连发」在加了兜底之后**仍然成立**。
+    #[test]
+    fn 加了兜底之后按住连按仍然只触发一次() {
+        let mut latch = Latch::new();
+        latch.on_ctrl_change(true);
+        assert!(latch.try_fire_any(), "第一次放行");
+        // 用户没松开 Control,又按了一次(迟到的「按下」边沿到了)
+        latch.on_ctrl_change(true);
+        assert!(!latch.try_fire_any(), "没松开就不许再触发");
+        assert!(!latch.on_ctrl_poll(true), "物理上还按着,轮询也不许解锁");
+        assert!(!latch.try_fire_any(), "还是不许再触发");
+        // 松开了
+        latch.on_ctrl_change(false);
+        assert!(latch.is_armed(), "松开才重新武装");
+        assert!(latch.try_fire_any(), "重新按住之后能再触发一次");
+    }
+
+    /// 边沿与轮询**同时**说「松开」也不会把状态弄坏(解锁是幂等的)。
+    #[test]
+    fn 边沿与轮询同时报松开不弄坏状态() {
+        let mut latch = Latch::new();
+        latch.on_ctrl_change(true);
+        latch.try_fire_any();
+        latch.on_ctrl_change(false);
+        latch.on_ctrl_poll(false);
+        assert!(latch.is_armed());
+        assert!(!latch.is_blocked());
+        assert!(latch.try_fire_any());
+        // 再来一次「按住 → 触发」
+        latch.on_ctrl_change(true);
+        assert!(!latch.try_fire_any(), "触发过一次就该锁上");
+        assert!(!latch.is_armed());
+    }
+
+    /// 兜底轮询不能把「刚触发」的状态改坏。
+    #[test]
+    fn 轮询不破坏刚触发的状态() {
+        let mut latch = Latch::new();
+        latch.on_ctrl_change(true);
+        assert!(!latch.on_ctrl_poll(false), "没锁着就没什么可解");
+        assert!(latch.is_armed(), "还武装着");
+        assert!(latch.try_fire_any(), "该触发还是要触发");
     }
 }

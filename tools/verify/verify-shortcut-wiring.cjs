@@ -400,3 +400,106 @@ test('命中记录里要带「前台是哪个 App」', () => {
     '⌃D 的动作没有记下前台 App'
   );
 });
+
+// ── Control 观察器的兜底(2026-11-02 实测事故)────────────────────────
+//
+// 事故形态:⌃D 连着命中 14 次之后再按就没反应了。
+// App 自己落的 diag.json 里 `tap.alive=true` 但 `latchArmed=false`
+// ⇒ 观察器活着,闩锁锁着 ⇒ 插件回调照常触发,但被**静默拒掉**。
+//
+// 根因:闩锁的解锁**只有**一条路(事件边沿),而那一条路会丢
+// (tap 被系统关掉 / 重建窗口内的按键 / 安全输入期间一个事件都没有)
+// ⇒ 丢一次 ⇒ **永远锁着** ⇒ 快捷键永久失灵,且界面一句提示都没有。
+//
+// ⇒ 现在有**两路**来源:事件边沿(快)+ **兜底轮询**(直接问系统物理状态)。
+
+test('物理状态读的是硬件状态(HIDSystemState),不是会话合并状态', () => {
+  // ⚠️ `kCGEventSourceStateCombinedSessionState` 会把**别的 App 合成的**
+  // 修饰键也算进去(我们自己回放时就在合成按键)⇒
+  // 「Control 没按着」这个判断**永远不成立** ⇒ 兜底解锁形同虚设。
+  assert.match(
+    hotkeyRs,
+    /fn CGEventSourceFlagsState\(state:\s*u32\)\s*->\s*u64;/,
+    '没有声明 CGEventSourceFlagsState —— 读不到物理修饰键状态'
+  );
+  assert.match(
+    hotkeyRs,
+    /CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE:\s*u32\s*=\s*1;/,
+    '没有用硬件状态(kCGEventSourceStateHIDSystemState = 1)—— ' +
+      '会话合并状态会把别的 App 合成的修饰键算进来 ⇒ 兜底永远不生效'
+  );
+  assert.match(
+    hotkeyRs,
+    /CGEventFlags::from_bits_truncate\([\s\S]{0,160}?CGEventFlags::CGEventFlagControl/,
+    '没有判 Control 那一位 —— 读到的是别的修饰键'
+  );
+});
+
+test('观察器在跑的同时做兜底轮询(闩锁的解锁不能只靠事件边沿)', () => {
+  const start = hotkeyRs.indexOf('pub fn start_control_watch');
+  assert.ok(start >= 0, '找不到 start_control_watch');
+  const body = hotkeyRs.slice(start, hotkeyRs.indexOf('\n}\n', start));
+  assert.match(
+    body,
+    /s\.latch\.on_ctrl_poll\(held\)/,
+    '观察线程没有把物理状态喂给闩锁 —— 兜底轮询没接上 ⇒ 边沿丢一次就永久失灵'
+  );
+  assert.match(
+    body,
+    /run_in_mode\([\s\S]{0,200}?CONTROL_POLL_MS/,
+    '观察线程的 run loop 不是定时醒的 —— 兜底轮询没有机会跑'
+  );
+  assert.match(
+    hotkeyRs,
+    /const CONTROL_POLL_MS:\s*u64\s*=\s*100;/,
+    '轮询周期不是 100ms —— 与 Electron 版不同口径'
+  );
+  // 纯判定住在 hotkey_core.rs ⇒ 语义由**单测**盯着。
+  assert.match(
+    coreRs,
+    /pub fn on_ctrl_poll\(&mut self,\s*held:\s*bool\)\s*->\s*bool/,
+    'hotkey_core.rs 里没有兜底通道 —— 闩锁只有事件边沿那一条解锁路'
+  );
+  assert.match(
+    coreRs,
+    /fn 轮询能把卡住的闩锁解锁\(\)/,
+    '没有「兜底能把卡住的闩锁解锁」这条单测 —— 回归没人盯'
+  );
+});
+
+test('重建 tap 之后基线按物理状态校正,且**不**重置闩锁', () => {
+  const start = hotkeyRs.indexOf('pub fn start_control_watch');
+  const body = hotkeyRs.slice(start, hotkeyRs.indexOf('\n}\n', start));
+  // 重建会漏掉窗口内的按键 ⇒ 边沿检测的基线可能不准 ⇒
+  // 后面那一下真正的「松开」会被当成「没变化」丢掉 ⇒ 闩锁卡死。
+  assert.match(
+    body,
+    /s\.ctrl_down\s*=\s*control_key_held_physically\(\)/,
+    '重建之后没有按物理状态校正基线 —— 边沿检测会漏掉真正的「松开」⇒ 闩锁卡死'
+  );
+  // ⚠️ 反过来:重置闩锁会在用户**还按着** Control 的时候把它解锁
+  // ⇒「按住 Ctrl 连按不连发」的保护被弄丢。
+  // 解锁交给兜底轮询(它在「闩锁锁着、而物理上 Control 没按着」时才解锁)。
+  assert.ok(
+    !/s\.latch\s*=\s*Latch::new\(\)/.test(hotkeyRs),
+    '重建时把闩锁重置了 —— 用户还按着 Control 时保护被弄丢(解锁交给兜底轮询)'
+  );
+});
+
+test('诊断里能分清「闩锁卡住」和「用户正按着 Control」', () => {
+  assert.match(
+    hotkeyRs,
+    /"latchBlocked":\s*latch_blocked\(\)/,
+    '诊断里没有「闩锁是不是锁着」这一栏 —— 分不清卡住还是用户正按着'
+  );
+  assert.match(
+    hotkeyRs,
+    /"pollHeld":\s*poll_held\(\)/,
+    '诊断里没有「物理上 Control 现在按着没有」这一栏 —— 同样分不清'
+  );
+  assert.match(
+    hotkeyRs,
+    /"disableCount":\s*disable_count\(\)/,
+    '诊断里没有「tap 被关掉过几次」这一栏 —— 观察源出过事没人知道'
+  );
+});

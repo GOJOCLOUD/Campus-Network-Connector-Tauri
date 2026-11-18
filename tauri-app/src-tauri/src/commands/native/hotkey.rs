@@ -36,7 +36,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use core_foundation::runloop::CFRunLoop;
+use core_foundation::runloop::{CFRunLoop, CFRunLoopRunResult};
 use core_foundation_sys::runloop::kCFRunLoopDefaultMode;
 use core_graphics::event::{
     CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -44,6 +44,48 @@ use core_graphics::event::{
 };
 
 use super::hotkey_core::Latch;
+
+/// 兜底轮询的周期(毫秒):多久问一次系统「物理上 Control 现在按着没有」。
+///
+/// - 这是**解锁**的最坏延迟 —— 事件边沿丢了以后,用户最多多等这么久就能再触发;
+/// - 100ms 一次的系统状态查询几乎不花钱(读的是当前硬件修饰键状态)。
+///
+/// 与 Electron 版 `main.js` 的 `CONTROL_POLL_MS` **同值**。
+const CONTROL_POLL_MS: u64 = 100;
+
+// ── 物理 Control 状态(兜底轮询用)────────────────────────────────
+//
+// `core-graphics` 没有导出 `CGEventSourceFlagsState`,自己声明。
+//
+// ⚠️ 用 **HIDSystemState**(硬件状态)而不是 CombinedSessionState(会话合并状态):
+// 后者会把**别的 App 合成的**修饰键也算进去(我们自己回放时就在合成按键),
+// 那会让「Control 没按着」这个判断**永远不成立** ⇒ 兜底解锁形同虚设。
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventSourceFlagsState(state: u32) -> u64;
+}
+
+/// `kCGEventSourceStateHIDSystemState`(硬件状态)。
+const CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: u32 = 1;
+
+/// 当前**物理** Control 键是不是按着。
+///
+/// ## 为什么需要它
+///
+/// 事件边沿(tap)会**丢**:
+/// - 系统把 tap 关掉(超时 / 用户输入)—— 那一刻之后的边沿都没了;
+/// - tap 重建窗口内发生的按键收不到;
+/// - 安全输入(session 级 tap 收不到事件)期间一个事件都没有。
+///
+/// 而 latch 的解锁**只有**这一条路 ⇒ 丢一次 ⇒ 快捷键**永久失灵**
+/// (2026-11-02 实测事故:⌃D 连着命中 14 次之后再按就没反应了,
+///  `diag.json` 里 `tap.alive=true` 但 `latchArmed=false`)。
+///
+/// 这一路是**直接问系统「现在按着没有」**,不依赖任何事件 ⇒ 丢不了。
+fn control_key_held_physically() -> bool {
+    let flags = unsafe { CGEventSourceFlagsState(CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+    CGEventFlags::from_bits_truncate(flags).contains(CGEventFlags::CGEventFlagControl)
+}
 
 /// 只读观察器的状态。
 struct WatchState {
@@ -53,6 +95,15 @@ struct WatchState {
     error: String,
     /// **当前按住的 Control**(用来做边沿检测:只在状态变化时喂 latch)
     ctrl_down: bool,
+    /// **最近一次轮询**读到的物理状态(诊断用)。
+    ///
+    /// 这一栏能一眼分清两种「没反应」:
+    /// - `pollHeld=false` 而 `latchArmed=false` ⇒ **闩锁卡住了**
+    ///   (物理上 Control 明明没按着,却还锁着 ⇒ 解锁的那次事件丢了);
+    /// - `pollHeld=true` ⇒ 用户**正按着** Control,锁着是设计如此。
+    poll_held: bool,
+    /// tap 被系统关掉过几次(>0 = 观察源出过事,诊断用)。
+    disable_count: u64,
     /// **触发许可(latch)** —— 见 [`Latch`]
     latch: Latch,
 }
@@ -63,6 +114,8 @@ impl Default for WatchState {
             alive: false,
             error: String::new(),
             ctrl_down: false,
+            poll_held: false,
+            disable_count: 0,
             latch: Latch::new(),
         }
     }
@@ -158,17 +211,48 @@ pub fn latch_armed() -> bool {
         .unwrap_or(false)
 }
 
+/// latch 当前是不是**锁着**(诊断用)。
+///
+/// 与 `pollHeld` 一起看就是「为什么按了没反应」的答案:
+/// `latchBlocked=true` 而 `pollHeld=false` ⇒ **闩锁卡住了**(2026-11-02 事故的形态)。
+pub fn latch_blocked() -> bool {
+    state()
+        .lock()
+        .map(|s| s.latch.is_blocked())
+        .unwrap_or(false)
+}
+
+/// 最近一次轮询读到的**物理** Control 状态(诊断用)。
+pub fn poll_held() -> bool {
+    state().lock().map(|s| s.poll_held).unwrap_or(false)
+}
+
+/// tap 被系统关掉过几次(诊断用;>0 = 观察源出过事)。
+pub fn disable_count() -> u64 {
+    state().lock().map(|s| s.disable_count).unwrap_or(0)
+}
+
 /// 供运行自检读:当前状态。
 pub fn diagnostics() -> serde_json::Value {
     serde_json::json!({
         "alive": is_alive(),
         "error": last_error(),
         "latchArmed": latch_armed(),
+        "latchBlocked": latch_blocked(),
+        "pollHeld": poll_held(),
+        "disableCount": disable_count(),
     })
 }
 
 /// 原子开关(给上层看"我们期望它在跑")。
 static EXPECTED: AtomicBool = AtomicBool::new(false);
+
+/// **要停掉观察线程了**(App 退出时用)。
+///
+/// 观察线程的 run loop 是**定时唤醒**的(每 `CONTROL_POLL_MS` 一次),
+/// 所以要停它得有个标志 —— 光把 `alive` 置 false 只会让诊断字段好看,
+/// 线程还在跑。
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// 记录"我们期望观察器在跑"(启动时置 true)。
 pub fn set_expected(v: bool) {
@@ -246,18 +330,57 @@ pub fn start_control_watch() -> Result<bool, String> {
                     s.error.clear();
                 }
                 let _ = tx.send(Ok(()));
-                CFRunLoop::run_current();
+
+                // ── 跑 run loop,每 CONTROL_POLL_MS 醒一次 ──
+                //
+                // ① tap 被系统关掉(超时 / 用户输入)⇒ run loop 被 stop
+                //    ⇒ 退出这一段,外面重建它;
+                // ② **兜底轮询**:直接问系统「物理上 Control 现在按着没有」——
+                //    latch 的解锁不再只靠事件边沿。
+                //
+                //    为什么必须有这一路:事件边沿会丢(tap 被关掉 / 重建窗口内的
+                //    按键 / 安全输入期间一个事件都没有),而解锁原本**只有**那一条路
+                //    ⇒ 丢一次 latch 永远锁着 ⇒ 快捷键**永久失灵**
+                //    (2026-11-02 实测事故:⌃D 连着命中 14 次之后再按就没反应了,
+                //     `diag.json` 里 `tap.alive=true` 但 `latchArmed=false`)。
+                loop {
+                    let r = CFRunLoop::run_in_mode(
+                        unsafe { kCFRunLoopDefaultMode },
+                        Duration::from_millis(CONTROL_POLL_MS),
+                        false,
+                    );
+                    if STOPPING.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if r == CFRunLoopRunResult::Stopped {
+                        // tap 被系统关掉了 ⇒ 出去重建它。
+                        break;
+                    }
+                    // 兜底轮询:闩锁锁着、而物理上 Control 已经没按着 ⇒ 解锁。
+                    let held = control_key_held_physically();
+                    if let Ok(mut s) = state().lock() {
+                        s.poll_held = held;
+                        s.latch.on_ctrl_poll(held);
+                    }
+                }
 
                 // run loop 退出 = 系统把 tap 关了(超时/用户输入)⇒ 重建它。
                 // 不重建的话,latch 就"用着用着没了"(Control 再也观察不到松开)。
                 if let Ok(mut s) = state().lock() {
                     s.alive = false;
+                    s.disable_count += 1;
                     // 重建的 tap 会**漏掉**中间发生的事件 —— 可能正好包括
-                    // Control 的那一下"松开"。带着旧状态继续跑 ⇒ latch 卡在
-                    // "锁着" ⇒ 快捷键**彻底失灵**,用户怎么按都没反应。
-                    // 所以重建时把 latch 一起重置。
-                    s.ctrl_down = false;
-                    s.latch = Latch::new();
+                    // Control 的那一下"松开"。带着旧状态继续跑 ⇒ 边沿检测的
+                    // 基线不准(把"还按着"记成"没按着")⇒ 后面那一下真正的
+                    // "松开"会被当成"没变化"丢掉 ⇒ latch 卡在"锁着"
+                    // ⇒ 快捷键**彻底失灵**,用户怎么按都没反应。
+                    // 所以重建时基线按**物理状态**校正。
+                    s.ctrl_down = control_key_held_physically();
+                    // ⚠️ **不要**把 latch 重置成 `Latch::new()` ——
+                    // 那会在用户**还按着** Control 的时候把闩锁解锁
+                    // ⇒「按住 Ctrl 连按不连发」的保护被弄丢。
+                    // 解锁交给上面的兜底轮询:它在「闩锁锁着、而物理上
+                    // Control 没按着」时才解锁(最多晚一个轮询周期)。
                 }
                 thread::sleep(Duration::from_millis(300));
             }
@@ -277,6 +400,7 @@ pub fn start_control_watch() -> Result<bool, String> {
 
 /// 停止观察(退出 App 时用)。
 pub fn stop() {
+    STOPPING.store(true, Ordering::SeqCst);
     if let Ok(mut s) = state().lock() {
         s.alive = false;
     }
@@ -371,5 +495,36 @@ mod tests {
         s.on_ctrl_flag(false);
         assert!(s.latch.is_armed());
         assert!(s.latch.try_fire_any(), "重新按住 Control 之后应该能再触发");
+    }
+
+    /// **观察器这一层**:边沿丢了之后,兜底轮询要把闩锁解锁。
+    ///
+    /// 这是 2026-11-02 实测事故的那条路径:
+    /// 「松开」的边沿没到(被丢掉了)⇒ 兜底轮询(物理上 Control 没按着)
+    /// ⇒ 闩锁解锁 ⇒ 快捷键恢复。
+    #[test]
+    fn 观察器边沿丢了靠轮询解锁() {
+        let mut s = WatchState::default();
+        s.on_ctrl_flag(true); // Control 按下(边沿到了)
+        assert!(s.latch.try_fire_any(), "第一次放行");
+        assert!(!s.latch.is_armed());
+        // ⚠️ 这一下「Control 松开」的**边沿丢了** —— 什么边沿都没来。
+        // 兜底轮询:物理上 Control 已经没按着。
+        assert!(s.latch.on_ctrl_poll(false), "兜底轮询应该把闩锁解锁");
+        assert!(s.latch.is_armed(), "解锁之后必须重新武装");
+        assert!(s.latch.try_fire_any(), "再按一次必须还能触发");
+    }
+
+    /// 观察器这一层:物理上 Control 还按着时,轮询**不能**解锁。
+    ///
+    /// 这条守住「按住 Ctrl 连按不连发」的保护 —— 兜底不能把它弄丢。
+    #[test]
+    fn 观察器层轮询不会误解锁() {
+        let mut s = WatchState::default();
+        s.on_ctrl_flag(true);
+        assert!(s.latch.try_fire_any());
+        assert!(!s.latch.on_ctrl_poll(true), "还按着就不该解锁");
+        assert!(!s.latch.is_armed(), "还按着就必须继续锁着");
+        assert!(!s.latch.try_fire_any(), "还按着就不许再触发");
     }
 }
